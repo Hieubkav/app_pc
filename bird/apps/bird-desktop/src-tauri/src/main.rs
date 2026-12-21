@@ -2,18 +2,197 @@
 
 use bird_core::{
     BirdEngine, BirdEvent, ColumnMeta, DatabaseSchemaGraph, DatabaseSummary, PhpIniProfile,
-    PhpQuickSettings, PhpVersion, RuntimeSnapshot, SqlQueryResult, TableRowsPage, TableSummary,
+    PhpQuickSettings, PhpVersion, RuntimeSnapshot, SqlQueryResult, SqlTransferResult,
+    TableRowsPage, TableSummary,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use tauri::{Emitter, Manager, State, WindowEvent};
 
 #[cfg(windows)]
-use std::os::windows::process::CommandExt;
+mod win_dialog {
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct OPENFILENAMEW {
+        lStructSize: u32,
+        hwndOwner: *mut c_void,
+        hInstance: *mut c_void,
+        lpstrFilter: *const u16,
+        lpstrCustomFilter: *mut u16,
+        nMaxCustFilter: u32,
+        nFilterIndex: u32,
+        lpstrFile: *mut u16,
+        nMaxFile: u32,
+        lpstrFileTitle: *mut u16,
+        nMaxFileTitle: u32,
+        lpstrInitialDir: *const u16,
+        lpstrTitle: *const u16,
+        Flags: u32,
+        nFileOffset: u16,
+        nFileExtension: u16,
+        lpstrDefExt: *const u16,
+        lCustData: isize,
+        lpfnHook: *const c_void,
+        lpTemplateName: *const u16,
+        pvReserved: *mut c_void,
+        dwReserved: u32,
+        FlagsEx: u32,
+    }
+
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+        fn GetSaveFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lpOperation: *const u16,
+            lpFile: *const u16,
+            lpParameters: *const u16,
+            lpDirectory: *const u16,
+            nShowCmd: i32,
+        ) -> isize;
+    }
+
+    pub fn open_url_native(url: &str) -> Result<(), String> {
+        let op = to_wide_null("open");
+        let file = to_wide_null(url);
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if res <= 32 {
+            return Err(format!("Không mở được URL trên trình duyệt (code {res})"));
+        }
+        Ok(())
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn sql_filter() -> Vec<u16> {
+        "SQL Files (*.sql)\0*.sql\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect()
+    }
+
+    fn extract_path(buf: &[u16]) -> Option<PathBuf> {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+    }
+
+    pub fn pick_open_sql(title: &str) -> Option<PathBuf> {
+        let filter = sql_filter();
+        let title_w = to_wide_null(title);
+        let def_ext = to_wide_null("sql");
+        let mut file_buf = vec![0u16; 32768];
+
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: unsafe { GetForegroundWindow() },
+            hInstance: std::ptr::null_mut(),
+            lpstrFilter: filter.as_ptr(),
+            lpstrCustomFilter: std::ptr::null_mut(),
+            nMaxCustFilter: 0,
+            nFilterIndex: 1,
+            lpstrFile: file_buf.as_mut_ptr(),
+            nMaxFile: file_buf.len() as u32,
+            lpstrFileTitle: std::ptr::null_mut(),
+            nMaxFileTitle: 0,
+            lpstrInitialDir: std::ptr::null(),
+            lpstrTitle: title_w.as_ptr(),
+            Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+            nFileOffset: 0,
+            nFileExtension: 0,
+            lpstrDefExt: def_ext.as_ptr(),
+            lCustData: 0,
+            lpfnHook: std::ptr::null(),
+            lpTemplateName: std::ptr::null(),
+            pvReserved: std::ptr::null_mut(),
+            dwReserved: 0,
+            FlagsEx: 0,
+        };
+
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok != 0 {
+            extract_path(&file_buf)
+        } else {
+            None
+        }
+    }
+
+    pub fn pick_save_sql(title: &str, default_name: &str) -> Option<PathBuf> {
+        let filter = sql_filter();
+        let title_w = to_wide_null(title);
+        let def_ext = to_wide_null("sql");
+        let mut file_buf = vec![0u16; 32768];
+        let name_w: Vec<u16> = default_name.encode_utf16().collect();
+        let copy_len = name_w.len().min(file_buf.len() - 1);
+        file_buf[..copy_len].copy_from_slice(&name_w[..copy_len]);
+
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: unsafe { GetForegroundWindow() },
+            hInstance: std::ptr::null_mut(),
+            lpstrFilter: filter.as_ptr(),
+            lpstrCustomFilter: std::ptr::null_mut(),
+            nMaxCustFilter: 0,
+            nFilterIndex: 1,
+            lpstrFile: file_buf.as_mut_ptr(),
+            nMaxFile: file_buf.len() as u32,
+            lpstrFileTitle: std::ptr::null_mut(),
+            nMaxFileTitle: 0,
+            lpstrInitialDir: std::ptr::null(),
+            lpstrTitle: title_w.as_ptr(),
+            Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
+            nFileOffset: 0,
+            nFileExtension: 0,
+            lpstrDefExt: def_ext.as_ptr(),
+            lCustData: 0,
+            lpfnHook: std::ptr::null(),
+            lpTemplateName: std::ptr::null(),
+            pvReserved: std::ptr::null_mut(),
+            dwReserved: 0,
+            FlagsEx: 0,
+        };
+
+        let ok = unsafe { GetSaveFileNameW(&mut ofn) };
+        if ok != 0 {
+            extract_path(&file_buf)
+        } else {
+            None
+        }
+    }
+}
 
 struct AppState {
     engine: Arc<BirdEngine>,
@@ -157,6 +336,15 @@ async fn rescan_sites(state: State<'_, AppState>) -> Result<RuntimeSnapshot, Str
 }
 
 #[tauri::command]
+async fn install_phpmyadmin(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
+    let engine = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || engine.install_standalone_phpmyadmin())
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+        .map_err(map_err)
+}
+
+#[tauri::command]
 async fn sync_hosts(state: State<'_, AppState>) -> Result<(usize, RuntimeSnapshot), String> {
     let engine = Arc::clone(&state.engine);
     tokio::task::spawn_blocking(move || engine.sync_hosts())
@@ -254,6 +442,11 @@ async fn db_create_database(state: State<'_, AppState>, name: String) -> Result<
 }
 
 #[tauri::command]
+async fn db_drop_database(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    state.engine.db_drop_database(&name).await.map_err(map_err)
+}
+
+#[tauri::command]
 async fn db_backup_database(
     state: State<'_, AppState>,
     database: String,
@@ -263,6 +456,86 @@ async fn db_backup_database(
         .await
         .map_err(|e| format!("Task join error: {e}"))?
         .map_err(map_err)
+}
+
+#[tauri::command]
+async fn db_export_database(
+    state: State<'_, AppState>,
+    database: String,
+    dest_path: Option<String>,
+) -> Result<SqlTransferResult, String> {
+    let engine = Arc::clone(&state.engine);
+    let dest = dest_path.map(PathBuf::from);
+    tokio::task::spawn_blocking(move || engine.db_export_database(&database, dest))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn db_export_database_with_dialog(
+    state: State<'_, AppState>,
+    database: String,
+) -> Result<Option<SqlTransferResult>, String> {
+    let engine = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        let picked = {
+            let default_name = format!("{database}.sql");
+            let title = format!("Export database '{database}' ra file SQL");
+            win_dialog::pick_save_sql(&title, &default_name)
+        };
+        #[cfg(not(windows))]
+        let picked: Option<PathBuf> = None;
+
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let res = engine.db_export_database(&database, Some(path))?;
+        Ok(Some(res))
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+async fn db_import_sql_file(
+    state: State<'_, AppState>,
+    database: String,
+    sql_path: String,
+) -> Result<SqlTransferResult, String> {
+    let engine = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || engine.db_import_sql_file(&database, PathBuf::from(sql_path)))
+        .await
+        .map_err(|e| format!("Task join error: {e}"))?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn db_import_sql_with_dialog(
+    state: State<'_, AppState>,
+    database: String,
+) -> Result<Option<SqlTransferResult>, String> {
+    let engine = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        let picked = {
+            let title = format!("Chọn file .sql để import vào '{database}'");
+            win_dialog::pick_open_sql(&title)
+        };
+        #[cfg(not(windows))]
+        let picked: Option<PathBuf> = None;
+
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        let res = engine.db_import_sql_file(&database, path)?;
+        Ok(Some(res))
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -336,22 +609,31 @@ async fn php_ini_save_raw(
 
 #[tauri::command]
 fn open_in_explorer(path: String) -> Result<(), String> {
-    Command::new("explorer")
-        .arg(path)
-        .spawn()
+    let mut cmd = Command::new("explorer");
+    if Path::new(&path).is_file() {
+        cmd.arg(format!("/select,{path}"));
+    } else {
+        cmd.arg(path);
+    }
+    cmd.spawn()
         .map_err(|e| format!("Không mở được Explorer: {e}"))?;
     Ok(())
 }
 
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    let mut cmd = Command::new("cmd");
-    cmd.args(["/C", "start", "", &url]);
     #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn()
-        .map_err(|e| format!("Không mở được trình duyệt: {e}"))?;
-    Ok(())
+    {
+        win_dialog::open_url_native(&url)
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("Không mở được trình duyệt: {e}"))?;
+        Ok(())
+    }
 }
 
 fn main() {
@@ -364,6 +646,16 @@ fn main() {
             engine: Arc::clone(&engine),
         })
         .setup(move |app| {
+            let pma_engine = Arc::clone(&engine);
+            tauri::async_runtime::spawn(async move {
+                if !pma_engine.snapshot().phpmyadmin_standalone {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = pma_engine.install_standalone_phpmyadmin();
+                    })
+                    .await;
+                }
+            });
+
             let handle = app.handle().clone();
             let stream_engine = Arc::clone(&engine);
 
@@ -418,6 +710,7 @@ fn main() {
             add_park_path,
             add_manual_site,
             rescan_sites,
+            install_phpmyadmin,
             sync_hosts,
             start_mysql,
             stop_mysql,
@@ -429,7 +722,12 @@ fn main() {
             db_browse_table,
             db_execute_sql,
             db_create_database,
+            db_drop_database,
             db_backup_database,
+            db_export_database,
+            db_export_database_with_dialog,
+            db_import_sql_file,
+            db_import_sql_with_dialog,
             db_get_schema_graph,
             php_ini_read,
             php_ini_toggle_extension,

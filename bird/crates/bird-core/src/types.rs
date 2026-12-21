@@ -221,6 +221,9 @@ pub struct RuntimeSnapshot {
     pub sites: Vec<SiteEntry>,
     pub park_paths: Vec<PathBuf>,
     pub phpmyadmin_available: bool,
+    pub phpmyadmin_standalone: bool,
+    pub phpmyadmin_version: Option<String>,
+    pub phpmyadmin_path: Option<String>,
     pub phpmyadmin_url: String,
     pub port_conflicts: Vec<PortConflict>,
     pub recent_traces: Vec<HttpTrace>,
@@ -362,4 +365,12 @@ pub struct DatabaseSchemaGraph {
     pub database: String,
     pub tables: Vec<SchemaTableNode>,
     pub edges: Vec<SchemaRelationEdge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlTransferResult {
+    pub database: String,
+    pub file_path: String,
+    pub bytes: u64,
+    pub duration_ms: u64,
 }

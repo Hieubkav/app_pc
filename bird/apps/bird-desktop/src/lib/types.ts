@@ -110,6 +110,9 @@ export interface RuntimeSnapshot {
   sites: SiteEntry[];
   park_paths: string[];
   phpmyadmin_available: boolean;
+  phpmyadmin_standalone: boolean;
+  phpmyadmin_version: string | null;
+  phpmyadmin_path: string | null;
   phpmyadmin_url: string;
   port_conflicts: PortConflict[];
   recent_traces: HttpTrace[];
@@ -230,4 +233,11 @@ export interface DatabaseSchemaGraph {
   database: string;
   tables: SchemaTableNode[];
   edges: SchemaRelationEdge[];
+}
+
+export interface SqlTransferResult {
+  database: string;
+  file_path: string;
+  bytes: number;
+  duration_ms: number;
 }

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -7,6 +8,9 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FolderOpen,
+  Globe,
+  Home,
   LayoutList,
   Loader2,
   Network,
@@ -18,6 +22,8 @@ import {
   Search,
   Table2,
   Terminal,
+  Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { birdApi, formatBytes } from "../lib/api";
@@ -35,20 +41,113 @@ import { SchemaGraphView } from "./SchemaGraphView";
 interface Props {
   snapshot: RuntimeSnapshot;
   onStartMysql: () => Promise<void>;
+  onStartProxy: () => Promise<RuntimeSnapshot | null>;
+  onInstallPhpMyAdmin: () => Promise<RuntimeSnapshot | null>;
   onOpenUrl: (url: string) => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
 type StudioTab = "overview" | "browse" | "structure" | "schema" | "sql";
+type ViewMode = "studio" | "phpmyadmin";
 
-export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: Props) {
+const STORAGE_KEY = "bird.db_studio.state.v1";
+
+interface PersistedDbStudioState {
+  selectedDb: string | null;
+  selectedTableByDb: Record<string, string>;
+  subTab: StudioTab;
+  viewMode: ViewMode;
+  sidebarOpen: boolean;
+  pageSize: number;
+}
+
+function loadPersistedState(): PersistedDbStudioState {
+  const fallback: PersistedDbStudioState = {
+    selectedDb: null,
+    selectedTableByDb: {},
+    subTab: "browse",
+    viewMode: "studio",
+    sidebarOpen: true,
+    pageSize: 50,
+  };
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<PersistedDbStudioState>;
+    const validSubTabs: StudioTab[] = ["overview", "browse", "structure", "schema", "sql"];
+    return {
+      selectedDb: typeof parsed.selectedDb === "string" ? parsed.selectedDb : null,
+      selectedTableByDb:
+        parsed.selectedTableByDb && typeof parsed.selectedTableByDb === "object"
+          ? parsed.selectedTableByDb
+          : {},
+      subTab: parsed.subTab && validSubTabs.includes(parsed.subTab) ? parsed.subTab : "browse",
+      viewMode: parsed.viewMode === "phpmyadmin" ? "phpmyadmin" : "studio",
+      sidebarOpen: typeof parsed.sidebarOpen === "boolean" ? parsed.sidebarOpen : true,
+      pageSize:
+        typeof parsed.pageSize === "number" && [25, 50, 100].includes(parsed.pageSize)
+          ? parsed.pageSize
+          : 50,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function savePersistedState(state: PersistedDbStudioState): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function buildPhpMyAdminUrl(
+  baseUrl: string,
+  db: string | null,
+  table: string | null,
+  target: "auto" | "home" | "db" | "table" = "auto"
+): string {
+  const normalized = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+  if (target === "home" || !db) return normalized;
+  if ((target === "table" || (target === "auto" && table)) && table) {
+    return `${normalized}index.php?route=/sql&db=${encodeURIComponent(db)}&table=${encodeURIComponent(table)}`;
+  }
+  return `${normalized}index.php?route=/database/structure&db=${encodeURIComponent(db)}`;
+}
+
+export function DbStudioPanel({
+  snapshot,
+  onStartMysql,
+  onStartProxy,
+  onInstallPhpMyAdmin,
+  onOpenUrl,
+  onNotify,
+}: Props) {
+  const initialStateRef = useRef<PersistedDbStudioState | null>(null);
+  if (initialStateRef.current === null) {
+    initialStateRef.current = loadPersistedState();
+  }
+  const initial = initialStateRef.current;
+
   const [databases, setDatabases] = useState<DatabaseSummary[]>([]);
-  const [selectedDb, setSelectedDb] = useState<string | null>(null);
+  const [selectedDb, setSelectedDb] = useState<string | null>(initial.selectedDb);
+  const selectedTableByDbRef = useRef<Record<string, string>>({ ...initial.selectedTableByDb });
   const [tables, setTables] = useState<TableSummary[]>([]);
+  const [loadedTablesDb, setLoadedTablesDb] = useState<string | null>(null);
   const [selectedTable, setSelectedTable] = useState<string | null>(null);
-  const [subTab, setSubTab] = useState<StudioTab>("browse");
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [subTab, setSubTab] = useState<StudioTab>(initial.subTab);
+  const [viewMode, setViewMode] = useState<ViewMode>(initial.viewMode);
+  const [sidebarOpen, setSidebarOpen] = useState(initial.sidebarOpen);
   const [tableFilter, setTableFilter] = useState("");
+  const [refreshNonce, setRefreshNonce] = useState(0);
+
+  const [pmaUrl, setPmaUrl] = useState<string>(() =>
+    buildPhpMyAdminUrl(snapshot.phpmyadmin_url, initial.selectedDb, null, "db")
+  );
+  const [pmaReloadKey, setPmaReloadKey] = useState(0);
+  const [startingProxyForPma, setStartingProxyForPma] = useState(false);
+  const [installingPma, setInstallingPma] = useState(false);
 
   const [rowsPage, setRowsPage] = useState<TableRowsPage | null>(null);
   const [columnsMeta, setColumnsMeta] = useState<ColumnMeta[]>([]);
@@ -56,7 +155,7 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
   const [schemaLoading, setSchemaLoading] = useState(false);
 
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(50);
+  const [pageSize, setPageSize] = useState(initial.pageSize);
   const [searchText, setSearchText] = useState("");
   const [inspectRow, setInspectRow] = useState<{ columns: string[]; values: (string | null)[] } | null>(null);
 
@@ -65,25 +164,53 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
   const [loading, setLoading] = useState(false);
   const [newDbName, setNewDbName] = useState("");
   const [showNewDb, setShowNewDb] = useState(false);
+  const [confirmDropDb, setConfirmDropDb] = useState<DatabaseSummary | null>(null);
+  const [droppingDb, setDroppingDb] = useState(false);
+  const [transferring, setTransferring] = useState<"import" | "export" | null>(null);
+  const [lastExportedPath, setLastExportedPath] = useState<string | null>(null);
 
   const mysqlUp = snapshot.mysql.mode !== "stopped";
 
-  const loadDatabases = useCallback(async () => {
-    if (!mysqlUp) return;
-    setLoading(true);
-    try {
-      const list = await birdApi.dbListDatabases();
-      setDatabases(list);
-      setSelectedDb((prev) => {
-        if (prev && list.some((d) => d.name === prev)) return prev;
-        return list.find((d) => !d.is_system)?.name ?? list[0]?.name ?? null;
-      });
-    } catch (e) {
-      onNotify(String(e), true);
-    } finally {
-      setLoading(false);
+  useEffect(() => {
+    if (selectedDb && selectedTable) {
+      selectedTableByDbRef.current[selectedDb] = selectedTable;
     }
-  }, [mysqlUp, onNotify]);
+    savePersistedState({
+      selectedDb,
+      selectedTableByDb: selectedTableByDbRef.current,
+      subTab,
+      viewMode,
+      sidebarOpen,
+      pageSize,
+    });
+  }, [selectedDb, selectedTable, subTab, viewMode, sidebarOpen, pageSize]);
+
+  useEffect(() => {
+    if (viewMode === "phpmyadmin") {
+      setPmaUrl(buildPhpMyAdminUrl(snapshot.phpmyadmin_url, selectedDb, selectedTable, "auto"));
+    }
+  }, [snapshot.phpmyadmin_url, viewMode, selectedDb, selectedTable]);
+
+  const loadDatabases = useCallback(
+    async (preferDb?: string | null) => {
+      if (!mysqlUp) return;
+      setLoading(true);
+      try {
+        const list = await birdApi.dbListDatabases();
+        setDatabases(list);
+        setSelectedDb((prev) => {
+          const target = preferDb !== undefined ? preferDb : prev;
+          if (target && list.some((d) => d.name === target)) return target;
+          return list.find((d) => !d.is_system)?.name ?? list[0]?.name ?? null;
+        });
+      } catch (e) {
+        onNotify(String(e), true);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [mysqlUp, onNotify]
+  );
 
   useEffect(() => {
     if (mysqlUp) {
@@ -91,26 +218,48 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
     } else {
       setDatabases([]);
       setTables([]);
+      setLoadedTablesDb(null);
+      setSelectedTable(null);
       setRowsPage(null);
+      setColumnsMeta([]);
       setSchemaGraph(null);
     }
   }, [mysqlUp, loadDatabases]);
 
   useEffect(() => {
-    if (!mysqlUp || !selectedDb) return;
+    if (!mysqlUp || !selectedDb) {
+      setTables([]);
+      setLoadedTablesDb(null);
+      setSelectedTable(null);
+      setRowsPage(null);
+      setColumnsMeta([]);
+      setSchemaGraph(null);
+      return;
+    }
     let cancelled = false;
+    setSelectedTable(null);
+    setTables([]);
+    setLoadedTablesDb(null);
+    setRowsPage(null);
+    setColumnsMeta([]);
     setSchemaGraph(null);
+    setInspectRow(null);
+    setPage(1);
+    setSearchText("");
+    setTableFilter("");
+
     (async () => {
       try {
         const list = await birdApi.dbListTables(selectedDb);
         if (cancelled) return;
         setTables(list);
-        setSelectedTable((prev) =>
-          prev && list.some((t) => t.name === prev) ? prev : list[0]?.name ?? null
-        );
-        setPage(1);
-        setSearchText("");
-        setTableFilter("");
+        setLoadedTablesDb(selectedDb);
+        const savedTable = selectedTableByDbRef.current[selectedDb];
+        const nextTable =
+          savedTable && list.some((t) => t.name === savedTable)
+            ? savedTable
+            : list[0]?.name ?? null;
+        setSelectedTable(nextTable);
       } catch (e) {
         if (!cancelled) onNotify(String(e), true);
       }
@@ -118,10 +267,10 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
     return () => {
       cancelled = true;
     };
-  }, [mysqlUp, selectedDb, onNotify]);
+  }, [mysqlUp, selectedDb, refreshNonce, onNotify]);
 
   const loadTableContent = useCallback(async () => {
-    if (!mysqlUp || !selectedDb || !selectedTable) return;
+    if (!mysqlUp || !selectedDb || !selectedTable || loadedTablesDb !== selectedDb) return;
     setLoading(true);
     try {
       const [pageRes, colsRes] = await Promise.all([
@@ -135,13 +284,19 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
     } finally {
       setLoading(false);
     }
-  }, [mysqlUp, selectedDb, selectedTable, page, pageSize, searchText, onNotify]);
+  }, [mysqlUp, selectedDb, selectedTable, loadedTablesDb, page, pageSize, searchText, onNotify]);
 
   useEffect(() => {
-    if (selectedDb && selectedTable && mysqlUp && (subTab === "browse" || subTab === "structure")) {
+    if (
+      selectedDb &&
+      selectedTable &&
+      loadedTablesDb === selectedDb &&
+      mysqlUp &&
+      (subTab === "browse" || subTab === "structure")
+    ) {
       void loadTableContent();
     }
-  }, [selectedDb, selectedTable, page, pageSize, mysqlUp, subTab, loadTableContent]);
+  }, [selectedDb, selectedTable, loadedTablesDb, page, pageSize, mysqlUp, subTab, loadTableContent]);
 
   const loadSchemaGraph = useCallback(
     async (dbName: string) => {
@@ -164,6 +319,124 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
     }
   }, [subTab, mysqlUp, selectedDb, schemaGraph, loadSchemaGraph]);
 
+  const handleCreateDatabase = async () => {
+    const trimmed = newDbName.trim();
+    if (!trimmed) return;
+    try {
+      await birdApi.dbCreateDatabase(trimmed);
+      onNotify(`Đã tạo database '${trimmed}'`);
+      setNewDbName("");
+      setShowNewDb(false);
+      await loadDatabases(trimmed);
+    } catch (e) {
+      onNotify(String(e), true);
+    }
+  };
+
+  const handleDropDatabase = async () => {
+    if (!confirmDropDb) return;
+    const targetName = confirmDropDb.name;
+    setDroppingDb(true);
+    try {
+      await birdApi.dbDropDatabase(targetName);
+      setConfirmDropDb(null);
+      setLastExportedPath(null);
+      onNotify(`Đã xoá database '${targetName}'`);
+      await loadDatabases(null);
+    } catch (e) {
+      onNotify(String(e), true);
+    } finally {
+      setDroppingDb(false);
+    }
+  };
+
+  const handleExportSql = async () => {
+    if (!selectedDb || transferring) return;
+    setTransferring("export");
+    try {
+      const res = await birdApi.dbExportDatabaseWithDialog(selectedDb);
+      if (!res) return;
+      setLastExportedPath(res.file_path);
+      onNotify(
+        `Export '${res.database}' thành công (${formatBytes(res.bytes)} · ${res.duration_ms} ms) → ${res.file_path}`
+      );
+    } catch (e) {
+      onNotify(String(e), true);
+    } finally {
+      setTransferring(null);
+    }
+  };
+
+  const handleImportSql = async () => {
+    if (!selectedDb || transferring) return;
+    setTransferring("import");
+    try {
+      const res = await birdApi.dbImportSqlWithDialog(selectedDb);
+      if (!res) return;
+      onNotify(
+        `Import thành công vào '${res.database}' (${formatBytes(res.bytes)} · ${res.duration_ms} ms)`
+      );
+      await loadDatabases(selectedDb);
+      setRefreshNonce((n) => n + 1);
+    } catch (e) {
+      onNotify(String(e), true);
+    } finally {
+      setTransferring(null);
+    }
+  };
+
+  const handleOpenPhpMyAdminInBrowser = async (urlOverride?: string) => {
+    if (!snapshot.phpmyadmin_available) {
+      onNotify("Không tìm thấy thư mục phpMyAdmin trong XAMPP.", true);
+      return;
+    }
+    let baseUrl = snapshot.phpmyadmin_url;
+    if (!snapshot.proxy.running) {
+      setStartingProxyForPma(true);
+      const nextSnap = await onStartProxy();
+      setStartingProxyForPma(false);
+      if (!nextSnap || !nextSnap.proxy.running) return;
+      baseUrl = nextSnap.phpmyadmin_url;
+    }
+    const targetUrl =
+      urlOverride ??
+      (viewMode === "phpmyadmin"
+        ? pmaUrl
+        : buildPhpMyAdminUrl(
+            baseUrl,
+            selectedDb,
+            subTab === "browse" || subTab === "structure" ? selectedTable : null,
+            "auto"
+          ));
+    onOpenUrl(targetUrl);
+  };
+
+  const handleSwitchToPhpMyAdminView = async () => {
+    setViewMode("phpmyadmin");
+    const target = buildPhpMyAdminUrl(
+      snapshot.phpmyadmin_url,
+      selectedDb,
+      subTab === "browse" || subTab === "structure" ? selectedTable : null,
+      "auto"
+    );
+    setPmaUrl(target);
+    if (!snapshot.proxy.running && snapshot.phpmyadmin_available) {
+      setStartingProxyForPma(true);
+      const nextSnap = await onStartProxy();
+      setStartingProxyForPma(false);
+      if (nextSnap?.proxy.running) {
+        setPmaUrl(
+          buildPhpMyAdminUrl(
+            nextSnap.phpmyadmin_url,
+            selectedDb,
+            subTab === "browse" || subTab === "structure" ? selectedTable : null,
+            "auto"
+          )
+        );
+      }
+    }
+  };
+
   const runSql = async () => {
     if (!sqlText.trim()) return;
     setLoading(true);
@@ -171,6 +444,10 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
       const res = await birdApi.dbExecuteSql(selectedDb, sqlText);
       setSqlResult(res);
       onNotify(`${res.message} (${res.duration_ms} ms)`);
+      if (!res.is_result_set) {
+        await loadDatabases(selectedDb);
+        setRefreshNonce((n) => n + 1);
+      }
     } catch (e) {
       onNotify(String(e), true);
     } finally {
@@ -212,8 +489,8 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
 
   return (
     <div className="flex h-[calc(100vh-52px)] min-h-[560px] w-full overflow-hidden bg-white">
-      {/* phpMyAdmin-style Collapsible Left Tree Sidebar */}
-      {sidebarOpen && (
+      {/* phpMyAdmin-style Collapsible Left Tree Sidebar (only in Bird Studio mode) */}
+      {viewMode === "studio" && sidebarOpen && (
         <aside className="flex w-[260px] shrink-0 flex-col border-r border-slate-300/80 bg-[#edf2f7]">
           <div className="space-y-2 border-b border-slate-300/70 p-3">
             <div className="flex items-center justify-between">
@@ -232,7 +509,25 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
                 </button>
                 <button
                   type="button"
-                  onClick={() => void loadDatabases()}
+                  disabled={!currentDbMeta || currentDbMeta.is_system}
+                  onClick={() => currentDbMeta && !currentDbMeta.is_system && setConfirmDropDb(currentDbMeta)}
+                  className="rounded-md p-1 text-slate-600 transition hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-35"
+                  title={
+                    currentDbMeta?.is_system
+                      ? "Không thể xoá database hệ thống"
+                      : selectedDb
+                        ? `Xoá database '${selectedDb}'`
+                        : "Chọn database để xoá"
+                  }
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void loadDatabases(selectedDb);
+                    setRefreshNonce((n) => n + 1);
+                  }}
                   className="rounded-md p-1 text-slate-600 transition hover:bg-white hover:text-slate-950"
                   title="Làm mới"
                 >
@@ -279,23 +574,18 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
                 <input
                   value={newDbName}
                   onChange={(e) => setNewDbName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleCreateDatabase();
+                    }
+                  }}
                   placeholder="ten_db_moi"
                   className="flex-1 rounded-md bg-white px-2.5 py-1.5 text-xs text-slate-800 ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-emerald-500"
                 />
                 <button
                   type="button"
-                  onClick={async () => {
-                    if (!newDbName.trim()) return;
-                    try {
-                      await birdApi.dbCreateDatabase(newDbName.trim());
-                      onNotify(`Đã tạo database '${newDbName.trim()}'`);
-                      setNewDbName("");
-                      setShowNewDb(false);
-                      await loadDatabases();
-                    } catch (e) {
-                      onNotify(String(e), true);
-                    }
-                  }}
+                  onClick={() => void handleCreateDatabase()}
                   className="rounded-md bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700"
                 >
                   Tạo
@@ -349,22 +639,54 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
           </div>
 
           {selectedDb && (
-            <div className="flex items-center justify-between border-t border-slate-300/70 bg-white px-3 py-2 text-[11px] font-medium text-slate-700">
-              <span>{currentDbMeta ? formatBytes(currentDbMeta.size_bytes) : ""}</span>
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    const file = await birdApi.dbBackupDatabase(selectedDb);
-                    onNotify(`Backup thành công: ${file}`);
-                  } catch (e) {
-                    onNotify(String(e), true);
+            <div className="space-y-1.5 border-t border-slate-300/70 bg-white px-3 py-2 text-[11px] font-medium text-slate-700">
+              <div className="flex items-center justify-between text-[10px] text-slate-500">
+                <span>{currentDbMeta ? `${currentDbMeta.table_count} bảng · ${formatBytes(currentDbMeta.size_bytes)}` : ""}</span>
+                {lastExportedPath && (
+                  <button
+                    type="button"
+                    onClick={() => void birdApi.openInExplorer(lastExportedPath)}
+                    className="inline-flex items-center gap-1 font-semibold text-sky-700 hover:underline"
+                    title={lastExportedPath}
+                  >
+                    <FolderOpen className="h-3 w-3" /> Mở file
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  disabled={transferring !== null || currentDbMeta?.is_system}
+                  onClick={() => void handleImportSql()}
+                  className="inline-flex items-center justify-center gap-1 rounded-md bg-emerald-50 px-2 py-1.5 font-semibold text-emerald-800 ring-1 ring-emerald-200 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-45"
+                  title={
+                    currentDbMeta?.is_system
+                      ? "Không import trực tiếp vào database hệ thống"
+                      : `Import file .sql vào '${selectedDb}'`
                   }
-                }}
-                className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2.5 py-1 font-semibold text-slate-800 ring-1 ring-slate-200 transition hover:bg-sky-50 hover:text-sky-800"
-              >
-                <Download className="h-3 w-3" /> Backup .sql
-              </button>
+                >
+                  {transferring === "import" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Upload className="h-3 w-3" />
+                  )}
+                  Import .sql
+                </button>
+                <button
+                  type="button"
+                  disabled={transferring !== null}
+                  onClick={() => void handleExportSql()}
+                  className="inline-flex items-center justify-center gap-1 rounded-md bg-slate-100 px-2 py-1.5 font-semibold text-slate-800 ring-1 ring-slate-200 transition hover:bg-sky-50 hover:text-sky-800 disabled:cursor-not-allowed disabled:opacity-45"
+                  title={`Export '${selectedDb}' ra file .sql`}
+                >
+                  {transferring === "export" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Download className="h-3 w-3" />
+                  )}
+                  Export .sql
+                </button>
+              </div>
             </div>
           )}
         </aside>
@@ -375,60 +697,146 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
         {/* Compact phpMyAdmin Action Bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 bg-white px-4 py-2">
           <div className="flex flex-wrap items-center gap-2">
-            {!sidebarOpen && (
+            {/* View Mode Toggle: Bird Studio vs phpMyAdmin */}
+            <div className="flex items-center gap-0.5 rounded-lg bg-slate-200/75 p-0.5 ring-1 ring-slate-300/60">
               <button
                 type="button"
-                onClick={() => setSidebarOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-200"
-                title="Mở lại danh sách DB & Tables"
+                onClick={() => setViewMode("studio")}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold transition ${
+                  viewMode === "studio"
+                    ? "bg-white text-slate-900 shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+                title="Chế độ Bird DB Studio tốc độ cao"
               >
-                <PanelLeftOpen className="h-3.5 w-3.5" />
-                <span className="font-mono">{selectedDb}</span>
+                <Database className="h-3.5 w-3.5 text-emerald-700" />
+                Bird Studio
               </button>
-            )}
-
-            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-              {(
-                [
-                  ["overview", "Tổng quan DB", LayoutList],
-                  ["browse", "Duyệt dữ liệu", Table2],
-                  ["structure", "Cấu trúc", Database],
-                  ["sql", "SQL", Terminal],
-                ] as const
-              ).map(([key, label, Icon]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setSubTab(key)}
-                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
-                    subTab === key
-                      ? "bg-white text-sky-700 shadow-2xs"
-                      : "text-slate-600 hover:text-slate-900"
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {label}
-                </button>
-              ))}
+              <button
+                type="button"
+                onClick={() => void handleSwitchToPhpMyAdminView()}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold transition ${
+                  viewMode === "phpmyadmin"
+                    ? "bg-[#f89c0e] text-white shadow-xs"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+                title="Chế độ xem phpMyAdmin đầy đủ UI & tính năng ngay trong Bird"
+              >
+                <Globe className="h-3.5 w-3.5" />
+                phpMyAdmin
+              </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setSubTab("schema")}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                subTab === "schema"
-                  ? "bg-indigo-600 text-white shadow-sm shadow-indigo-600/20"
-                  : "bg-indigo-50 text-indigo-800 hover:bg-indigo-100"
-              }`}
-              title="Biến toàn bộ bảng & khóa ngoại trong DB thành biểu đồ tương tác dạng Convex"
-            >
-              <Network className="h-3.5 w-3.5" />
-              Sơ đồ Schema (Convex)
-            </button>
+            {viewMode === "studio" ? (
+              <>
+                {!sidebarOpen && (
+                  <button
+                    type="button"
+                    onClick={() => setSidebarOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-200"
+                    title="Mở lại danh sách DB & Tables"
+                  >
+                    <PanelLeftOpen className="h-3.5 w-3.5" />
+                    <span className="font-mono">{selectedDb}</span>
+                  </button>
+                )}
+
+                <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+                  {(
+                    [
+                      ["overview", "Tổng quan DB", LayoutList],
+                      ["browse", "Duyệt dữ liệu", Table2],
+                      ["structure", "Cấu trúc", Database],
+                      ["sql", "SQL", Terminal],
+                    ] as const
+                  ).map(([key, label, Icon]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setSubTab(key)}
+                      className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                        subTab === key
+                          ? "bg-white text-sky-700 shadow-2xs"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setSubTab("schema")}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    subTab === "schema"
+                      ? "bg-indigo-600 text-white shadow-sm shadow-indigo-600/20"
+                      : "bg-indigo-50 text-indigo-800 hover:bg-indigo-100"
+                  }`}
+                  title="Biến toàn bộ bảng & khóa ngoại trong DB thành biểu đồ tương tác dạng Convex"
+                >
+                  <Network className="h-3.5 w-3.5" />
+                  Sơ đồ Schema (Convex)
+                </button>
+              </>
+            ) : (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPmaUrl(buildPhpMyAdminUrl(snapshot.phpmyadmin_url, null, null, "home"));
+                    setPmaReloadKey((k) => k + 1);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-200"
+                >
+                  <Home className="h-3.5 w-3.5" /> Trang chủ
+                </button>
+                {selectedDb && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPmaUrl(buildPhpMyAdminUrl(snapshot.phpmyadmin_url, selectedDb, null, "db"));
+                      setPmaReloadKey((k) => k + 1);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-emerald-800 ring-1 ring-emerald-200 transition hover:bg-emerald-100"
+                  >
+                    <Database className="h-3 w-3" /> {selectedDb}
+                  </button>
+                )}
+                {selectedDb && selectedTable && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPmaUrl(
+                        buildPhpMyAdminUrl(snapshot.phpmyadmin_url, selectedDb, selectedTable, "table")
+                      );
+                      setPmaReloadKey((k) => k + 1);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-sky-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-sky-800 ring-1 ring-sky-200 transition hover:bg-sky-100"
+                  >
+                    <Table2 className="h-3 w-3" /> {selectedTable}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPmaReloadKey((k) => k + 1)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-200"
+                  title="Tải lại phpMyAdmin"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" /> Tải lại
+                </button>
+                {snapshot.phpmyadmin_standalone && (
+                  <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
+                    Bird Standalone {snapshot.phpmyadmin_version ? `v${snapshot.phpmyadmin_version}` : ""}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2.5">
-            {selectedDb && (
+            {viewMode === "studio" && selectedDb && (
               <div className="hidden items-center gap-1 font-mono text-xs text-slate-500 xl:flex">
                 <button
                   type="button"
@@ -448,18 +856,86 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
 
             <button
               type="button"
-              onClick={() => onOpenUrl(snapshot.phpmyadmin_url)}
-              disabled={!snapshot.proxy.running || !snapshot.phpmyadmin_available}
-              className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-200 disabled:opacity-45"
-              title="Mở phpMyAdmin bản gốc (chạy qua Bird, không cần Apache)"
+              onClick={() => void handleOpenPhpMyAdminInBrowser()}
+              disabled={!snapshot.phpmyadmin_available || startingProxyForPma}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-sky-700 disabled:opacity-45"
+              title="Mở phpMyAdmin bản gốc trên trình duyệt (đúng DB/bảng đang chọn, không cần Apache)"
             >
-              <ExternalLink className="h-3.5 w-3.5" /> phpMyAdmin
+              {startingProxyForPma ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ExternalLink className="h-3.5 w-3.5" />
+              )}
+              Mở trình duyệt
             </button>
           </div>
         </div>
 
+        {/* FULL PHPMYADMIN VIEW MODE */}
+        {viewMode === "phpmyadmin" && (
+          <div className="flex flex-1 flex-col overflow-hidden bg-[#f8fafc]">
+            {!snapshot.phpmyadmin_available ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center text-xs text-slate-500">
+                <p className="text-sm font-bold text-slate-900">Chưa cài đặt phpMyAdmin độc lập cho Bird</p>
+                <p className="max-w-md">
+                  Bird sẽ tự tải phpMyAdmin chính thức vào <code className="rounded bg-slate-200 px-1.5 py-0.5">Bird\runtime\phpmyadmin</code> và cấu hình sẵn, hoàn toàn không phụ thuộc XAMPP.
+                </p>
+                <button
+                  type="button"
+                  disabled={installingPma}
+                  onClick={async () => {
+                    setInstallingPma(true);
+                    await onInstallPhpMyAdmin();
+                    setInstallingPma(false);
+                  }}
+                  className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {installingPma ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  Tải & cài phpMyAdmin độc lập
+                </button>
+              </div>
+            ) : !snapshot.proxy.running ? (
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-100 text-amber-700">
+                  <Globe className="h-6 w-6" />
+                </div>
+                <p className="text-sm font-bold text-slate-900">
+                  Cần bật HTTP Proxy của Bird để chạy phpMyAdmin
+                </p>
+                <p className="max-w-md text-xs text-slate-500">
+                  Bird chạy trực tiếp phpMyAdmin qua Rust FastCGI + PHP {snapshot.default_php}, không cần Apache.
+                </p>
+                <button
+                  type="button"
+                  disabled={startingProxyForPma}
+                  onClick={() => void handleSwitchToPhpMyAdminView()}
+                  className="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-sky-700 disabled:opacity-50"
+                >
+                  {startingProxyForPma ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                  )}
+                  Bật HTTP Proxy & mở phpMyAdmin
+                </button>
+              </div>
+            ) : (
+              <iframe
+                key={`${pmaUrl}#${pmaReloadKey}`}
+                src={pmaUrl}
+                title="phpMyAdmin"
+                className="h-full w-full flex-1 border-0 bg-white"
+              />
+            )}
+          </div>
+        )}
+
         {/* TAB 1: DB Overview (phpMyAdmin Tables Summary) */}
-        {subTab === "overview" && (
+        {viewMode === "studio" && subTab === "overview" && (
           <div className="flex-1 overflow-auto bg-[#f8fafc] p-5">
             <div className="bird-card overflow-hidden rounded-xl">
               <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 px-5 py-3">
@@ -471,13 +947,50 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
                     {tables.length} bảng · Tổng dung lượng {currentDbMeta ? formatBytes(currentDbMeta.size_bytes) : "0 B"}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setSubTab("schema")}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700"
-                >
-                  <Network className="h-3.5 w-3.5" /> Xem biểu đồ Schema
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={transferring !== null || currentDbMeta?.is_system}
+                    onClick={() => void handleImportSql()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white shadow-xs hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {transferring === "import" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="h-3.5 w-3.5" />
+                    )}
+                    Import .sql
+                  </button>
+                  <button
+                    type="button"
+                    disabled={transferring !== null}
+                    onClick={() => void handleExportSql()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3 py-2 text-xs font-semibold text-slate-700 ring-1 ring-slate-200 hover:bg-sky-50 hover:text-sky-800 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {transferring === "export" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5" />
+                    )}
+                    Export .sql
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubTab("schema")}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700"
+                  >
+                    <Network className="h-3.5 w-3.5" /> Xem biểu đồ Schema
+                  </button>
+                  {currentDbMeta && !currentDbMeta.is_system && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDropDb(currentDbMeta)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 ring-1 ring-rose-200 hover:bg-rose-100"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" /> Xoá DB
+                    </button>
+                  )}
+                </div>
               </div>
 
               <table className="w-full text-left text-xs">
@@ -545,7 +1058,7 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
         )}
 
         {/* TAB 2: Browse Data (Full-width phpMyAdmin Data Grid) */}
-        {subTab === "browse" && (
+        {viewMode === "studio" && subTab === "browse" && (
           <div className="flex flex-1 flex-col overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-[#f8fafc] px-4 py-2">
               <div className="flex items-center gap-2">
@@ -622,7 +1135,28 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
             </div>
 
             <div className="flex-1 overflow-auto bg-white">
-              {!rowsPage ? (
+              {tables.length === 0 && loadedTablesDb === selectedDb ? (
+                <div className="flex flex-col items-center justify-center gap-3 py-16 text-center text-xs text-slate-500">
+                  <p>
+                    Database <strong className="font-mono text-slate-800">{selectedDb}</strong> chưa có bảng nào.
+                  </p>
+                  {currentDbMeta && !currentDbMeta.is_system && (
+                    <button
+                      type="button"
+                      disabled={transferring !== null}
+                      onClick={() => void handleImportSql()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      {transferring === "import" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="h-3.5 w-3.5" />
+                      )}
+                      Import file .sql vào {selectedDb}
+                    </button>
+                  )}
+                </div>
+              ) : !rowsPage ? (
                 <div className="py-12 text-center text-xs text-slate-500">
                   Chọn một bảng ở cột bên trái để xem dữ liệu.
                 </div>
@@ -691,7 +1225,7 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
         )}
 
         {/* TAB 3: Structure */}
-        {subTab === "structure" && (
+        {viewMode === "studio" && subTab === "structure" && (
           <div className="flex-1 overflow-auto bg-[#f8fafc] p-5">
             <div className="bird-card overflow-hidden rounded-xl">
               <table className="w-full text-left text-xs">
@@ -729,7 +1263,7 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
         )}
 
         {/* TAB 4: Convex-style Interactive Schema Graph */}
-        {subTab === "schema" && (
+        {viewMode === "studio" && subTab === "schema" && (
           schemaLoading || !schemaGraph ? (
             <div className="flex flex-1 items-center justify-center gap-2 bg-[#f8fafc] text-xs text-slate-500">
               <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
@@ -750,7 +1284,7 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
         )}
 
         {/* TAB 5: SQL Console */}
-        {subTab === "sql" && (
+        {viewMode === "studio" && subTab === "sql" && (
           <div className="flex flex-1 flex-col overflow-hidden">
             <div className="border-b border-slate-200/80 bg-[#f8fafc] p-4">
               <textarea
@@ -783,14 +1317,31 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
                     </button>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void runSql()}
-                  disabled={loading}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-sky-700 disabled:opacity-50"
-                >
-                  <Play className="h-3.5 w-3.5 fill-current" /> Chạy SQL (Ctrl+Enter)
-                </button>
+                <div className="flex items-center gap-2">
+                  {selectedDb && !currentDbMeta?.is_system && (
+                    <button
+                      type="button"
+                      disabled={transferring !== null}
+                      onClick={() => void handleImportSql()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 ring-1 ring-emerald-200 hover:bg-emerald-100 disabled:opacity-50"
+                    >
+                      {transferring === "import" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="h-3.5 w-3.5" />
+                      )}
+                      Import file .sql
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void runSql()}
+                    disabled={loading}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-sky-700 disabled:opacity-50"
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" /> Chạy SQL (Ctrl+Enter)
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -848,6 +1399,55 @@ export function DbStudioPanel({ snapshot, onStartMysql, onOpenUrl, onNotify }: P
           </div>
         )}
       </section>
+
+      {/* Confirm Drop Database Modal */}
+      {confirmDropDb && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-6 backdrop-blur-[1px]"
+          onClick={() => !droppingDb && setConfirmDropDb(null)}
+        >
+          <div
+            className="w-full max-w-md overflow-hidden rounded-2xl bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3 border-b border-slate-100 px-5 py-4">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-rose-100 text-rose-600">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-bold text-slate-900">Xoá database?</h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-600">
+                  Bạn sắp chạy <code className="rounded bg-rose-50 px-1.5 py-0.5 font-mono text-rose-700">DROP DATABASE `{confirmDropDb.name}`</code>{" "}
+                  ({confirmDropDb.table_count} bảng · {formatBytes(confirmDropDb.size_bytes)}). Toàn bộ dữ liệu sẽ bị xoá vĩnh viễn và không thể khôi phục.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 bg-slate-50 px-5 py-3">
+              <button
+                type="button"
+                disabled={droppingDb}
+                onClick={() => setConfirmDropDb(null)}
+                className="rounded-lg bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 ring-1 ring-slate-200 hover:bg-slate-100 disabled:opacity-50"
+              >
+                Huỷ
+              </button>
+              <button
+                type="button"
+                disabled={droppingDb}
+                onClick={() => void handleDropDatabase()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-rose-700 disabled:opacity-50"
+              >
+                {droppingDb ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-3.5 w-3.5" />
+                )}
+                Xoá vĩnh viễn
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Row Inspector Modal for Long Content / JSON */}
       {inspectRow && (

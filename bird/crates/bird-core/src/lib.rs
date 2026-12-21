@@ -7,6 +7,7 @@ pub mod hosts;
 pub mod mysql;
 pub mod php_ini;
 pub mod php_pool;
+pub mod phpmyadmin;
 pub mod proxy;
 pub mod types;
 

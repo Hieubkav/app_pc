@@ -85,14 +85,16 @@ export function App() {
     key: string,
     fn: () => Promise<RuntimeSnapshot>,
     okMsg?: string
-  ) => {
+  ): Promise<RuntimeSnapshot | null> => {
     setBusyKey(key);
     try {
       const snap = await fn();
       setSnapshot(snap);
       if (okMsg) notify(okMsg);
+      return snap;
     } catch (e) {
       notify(String(e), true);
+      return null;
     } finally {
       setBusyKey(null);
     }
@@ -168,6 +170,13 @@ export function App() {
               setTraces([]);
             }}
             onOpenUrl={(url) => void birdApi.openUrl(url)}
+            onInstallPhpMyAdmin={() =>
+              void runAction(
+                "pma-install",
+                () => birdApi.installPhpMyAdmin(),
+                "Đã cài đặt phpMyAdmin độc lập cho Bird"
+              )
+            }
             onSwitchTab={setTab}
           />
         )}
@@ -209,16 +218,32 @@ export function App() {
           />
         )}
 
-        {tab === "db" && (
+        <div
+          className={
+            tab === "db"
+              ? "flex w-full flex-1 flex-col overflow-hidden"
+              : "hidden"
+          }
+        >
           <DbStudioPanel
             snapshot={snapshot}
             onStartMysql={async () => {
               await runAction("mysql", () => birdApi.startMysql(), "MariaDB đã sẵn sàng");
             }}
+            onStartProxy={() =>
+              runAction("proxy", () => birdApi.startProxy(null), "HTTP Proxy đã bật")
+            }
+            onInstallPhpMyAdmin={() =>
+              runAction(
+                "pma-install",
+                () => birdApi.installPhpMyAdmin(),
+                "Đã cài đặt phpMyAdmin độc lập cho Bird"
+              )
+            }
             onOpenUrl={(url) => void birdApi.openUrl(url)}
             onNotify={notify}
           />
-        )}
+        </div>
 
         {tab === "logs" && (
           <LogsPanel

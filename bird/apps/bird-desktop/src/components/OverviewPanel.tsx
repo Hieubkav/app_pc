@@ -32,6 +32,7 @@ interface Props {
   onOpenPhpIni: (v: PhpVersion) => void;
   onClearTraces: () => void;
   onOpenUrl: (url: string) => void;
+  onInstallPhpMyAdmin: () => void;
   onSwitchTab: (tab: "overview" | "sites" | "db" | "logs") => void;
 }
 
@@ -58,6 +59,7 @@ export function OverviewPanel({
   onOpenPhpIni,
   onClearTraces,
   onOpenUrl,
+  onInstallPhpMyAdmin,
   onSwitchTab,
 }: Props) {
   const latest = telemetry[telemetry.length - 1];
@@ -213,24 +215,76 @@ export function OverviewPanel({
           <div className="p-5">
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-2 text-xs font-semibold text-slate-600">
-                <Flame className="h-4 w-4 text-indigo-600" /> phpMyAdmin
+                <Flame className="h-4 w-4 text-indigo-600" /> phpMyAdmin{" "}
+                {snapshot.phpmyadmin_version ? `v${snapshot.phpmyadmin_version}` : ""}
               </span>
-              <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-900">
-                {snapshot.phpmyadmin_available ? "Không cần Apache" : "Chưa có"}
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                  snapshot.phpmyadmin_standalone
+                    ? "bg-emerald-100 text-emerald-900"
+                    : snapshot.phpmyadmin_available
+                    ? "bg-amber-100 text-amber-900"
+                    : "bg-slate-100 text-slate-600"
+                }`}
+              >
+                {snapshot.phpmyadmin_standalone
+                  ? "Bird Standalone"
+                  : snapshot.phpmyadmin_available
+                  ? "XAMPP Fallback"
+                  : "Chưa cài"}
               </span>
             </div>
-            <p className="mt-3 text-xs leading-relaxed text-slate-500">
-              Chạy trực tiếp <code className="rounded bg-slate-100 px-1 py-0.5 text-slate-700">C:\xampp\phpMyAdmin</code> qua Rust FastCGI của Bird.
+            <p className="mt-3 truncate text-xs leading-relaxed text-slate-500" title={snapshot.phpmyadmin_path ?? ""}>
+              {snapshot.phpmyadmin_standalone ? (
+                <>
+                  Độc lập trong <code className="rounded bg-slate-100 px-1 py-0.5 text-slate-700">Bird\runtime\phpmyadmin</code>
+                </>
+              ) : snapshot.phpmyadmin_available ? (
+                <>
+                  Đang mượn từ XAMPP — bấm cài bản độc lập để tách hẳn XAMPP.
+                </>
+              ) : (
+                <>Tải & cài phpMyAdmin độc lập ngay trong Bird, không cần XAMPP/Apache.</>
+              )}
             </p>
-            <div className="mt-4">
-              <button
-                type="button"
-                onClick={() => onOpenUrl(snapshot.phpmyadmin_url)}
-                disabled={!snapshot.proxy.running || !snapshot.phpmyadmin_available}
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-50 py-2 text-xs font-semibold text-indigo-800 transition hover:bg-indigo-100 disabled:opacity-45"
-              >
-                <ExternalLink className="h-3.5 w-3.5" /> Mở phpMyAdmin
-              </button>
+            <div className="mt-4 flex gap-2">
+              {snapshot.phpmyadmin_standalone ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenUrl(snapshot.phpmyadmin_url)}
+                  disabled={!snapshot.proxy.running}
+                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-indigo-50 py-2 text-xs font-semibold text-indigo-800 transition hover:bg-indigo-100 disabled:opacity-45"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" /> Mở phpMyAdmin
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={onInstallPhpMyAdmin}
+                    disabled={busyKey === "pma-install"}
+                    className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-indigo-600 py-2 text-xs font-semibold text-white transition hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {busyKey === "pma-install" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Flame className="h-3.5 w-3.5" />
+                    )}
+                    Cài bản độc lập
+                  </button>
+                  {snapshot.phpmyadmin_available && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenUrl(snapshot.phpmyadmin_url)}
+                      disabled={!snapshot.proxy.running}
+                      className="inline-flex items-center justify-center rounded-lg bg-indigo-50 px-3 text-indigo-700 transition hover:bg-indigo-100 disabled:opacity-45"
+                      title="Mở phpMyAdmin hiện có"
+                    >
+                      <ExternalLink className="h-4 w-4" />
+                    </button>
+                  )}
+                </>
+              )}
             </div>
           </div>
         </div>

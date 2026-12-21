@@ -1,4 +1,5 @@
 use crate::config::BirdConfig;
+use crate::phpmyadmin::PhpMyAdminLocation;
 use crate::types::{FrameworkKind, PhpInstallation, PhpVersion, SiteEntry, SiteOrigin};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
@@ -16,6 +17,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct XamppDiscovery {
     pub root: PathBuf,
     pub mysqld_exe: Option<PathBuf>,
+    pub mysql_exe: Option<PathBuf>,
     pub mysqladmin_exe: Option<PathBuf>,
     pub mysqldump_exe: Option<PathBuf>,
     pub mysql_data_dir: Option<PathBuf>,
@@ -112,14 +114,15 @@ fn query_php_version(php_exe: &Path) -> Option<String> {
 }
 
 pub fn discover_xampp() -> Option<XamppDiscovery> {
-    let candidates = [
-        PathBuf::from(r"C:\xampp"),
-        PathBuf::from(r"D:\xampp"),
-        PathBuf::from(r"E:\xampp"),
-    ];
-    let root = candidates.into_iter().find(|p| p.exists())?;
+    let candidates = collect_xampp_candidates();
+    let root = candidates
+        .iter()
+        .find(|p| is_valid_xampp_root(p))
+        .cloned()
+        .or_else(|| candidates.into_iter().find(|p| p.exists()))?;
     let mysql_bin = root.join("mysql").join("bin");
     let mysqld_exe = mysql_bin.join("mysqld.exe");
+    let mysql_exe = mysql_bin.join("mysql.exe");
     let mysqladmin_exe = mysql_bin.join("mysqladmin.exe");
     let mysqldump_exe = mysql_bin.join("mysqldump.exe");
     let data_dir = root.join("mysql").join("data");
@@ -159,6 +162,7 @@ pub fn discover_xampp() -> Option<XamppDiscovery> {
     Some(XamppDiscovery {
         root,
         mysqld_exe: mysqld_exe.exists().then_some(mysqld_exe),
+        mysql_exe: mysql_exe.exists().then_some(mysql_exe),
         mysqladmin_exe: mysqladmin_exe.exists().then_some(mysqladmin_exe),
         mysqldump_exe: mysqldump_exe.exists().then_some(mysqldump_exe),
         mysql_data_dir: data_dir.exists().then_some(data_dir),
@@ -169,6 +173,94 @@ pub fn discover_xampp() -> Option<XamppDiscovery> {
             .then_some(phpmyadmin_dir),
         database_dirs,
     })
+}
+
+fn is_valid_xampp_root(root: &Path) -> bool {
+    root.join("mysql").join("bin").join("mysqld.exe").exists()
+        || root.join("phpMyAdmin").join("index.php").exists()
+}
+
+fn collect_xampp_candidates() -> Vec<PathBuf> {
+    let mut list = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |p: PathBuf| {
+        let key = p.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            list.push(p);
+        }
+    };
+
+    if let Ok(custom) = std::env::var("BIRD_XAMPP_ROOT") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            push(PathBuf::from(trimmed));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        for root in discover_xampp_roots_from_registry() {
+            push(root);
+        }
+    }
+
+    push(PathBuf::from(r"C:\xampp"));
+    push(PathBuf::from(r"D:\xampp"));
+    push(PathBuf::from(r"E:\xampp"));
+
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        push(PathBuf::from(profile).join("Downloads").join("xampp"));
+    }
+
+    list
+}
+
+#[cfg(windows)]
+fn discover_xampp_roots_from_registry() -> Vec<PathBuf> {
+    use winreg::{RegKey, enums::*};
+
+    let mut roots = Vec::new();
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+
+    if let Ok(xampp_key) = hklm.open_subkey_with_flags(r"SOFTWARE\xampp", KEY_READ) {
+        if let Ok(dir) = xampp_key.get_value::<String, _>("Install_Dir") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                roots.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    for svc in ["mysql", "Apache2.4"] {
+        let subkey = format!(r"SYSTEM\CurrentControlSet\Services\{svc}");
+        if let Ok(key) = hklm.open_subkey_with_flags(&subkey, KEY_READ) {
+            if let Ok(image_path) = key.get_value::<String, _>("ImagePath") {
+                if let Some(root) = xampp_root_from_service_image(&image_path) {
+                    roots.push(root);
+                }
+            }
+        }
+    }
+
+    roots
+}
+
+fn xampp_root_from_service_image(image_path: &str) -> Option<PathBuf> {
+    let trimmed = image_path.trim();
+    let exe_str = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next()?
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    let exe_path = Path::new(exe_str);
+    // e.g. D:\hieubkav\downloads\xampp\mysql\bin\mysqld.exe -> 3 parents up
+    let bin_dir = exe_path.parent()?;
+    let comp_dir = bin_dir.parent()?;
+    let comp_name = comp_dir.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if comp_name == "mysql" || comp_name == "apache" {
+        return comp_dir.parent().map(Path::to_path_buf);
+    }
+    None
 }
 
 fn parse_mysql_version_line(raw: &str) -> String {
@@ -274,7 +366,7 @@ pub fn is_valid_web_project(dir: &Path) -> bool {
 pub fn discover_sites(
     config: &BirdConfig,
     available_php: &BTreeMap<PhpVersion, PhpInstallation>,
-    xampp: Option<&XamppDiscovery>,
+    phpmyadmin: Option<&PhpMyAdminLocation>,
     hosts_domains: &HashSet<String>,
 ) -> (Vec<SiteEntry>, Vec<PathBuf>) {
     let (tld, herd_park_paths) = discover_herd_park_paths();
@@ -414,31 +506,48 @@ pub fn discover_sites(
         );
     }
 
-    if let Some(x) = xampp {
-        if let Some(pma) = &x.phpmyadmin_dir {
-            let domain = format!("phpmyadmin.bird.{tld}");
-            let php_version = config
-                .site_php_overrides
-                .get(&domain)
+    if let Some(pma) = phpmyadmin {
+        let domain = format!("phpmyadmin.bird.{tld}");
+        let preferred_php = config
+            .site_php_overrides
+            .get(&domain)
+            .copied()
+            .unwrap_or(config.phpmyadmin_php);
+        let php_version = if available_php.contains_key(&preferred_php) {
+            preferred_php
+        } else if available_php.contains_key(&config.default_php) {
+            config.default_php
+        } else {
+            available_php
+                .keys()
+                .next_back()
                 .copied()
-                .unwrap_or(config.phpmyadmin_php);
-            sites_by_domain.insert(
-                domain.clone(),
-                SiteEntry {
-                    id: domain.clone(),
-                    name: "phpMyAdmin (XAMPP)".to_string(),
-                    in_hosts: hosts_domains.contains(&domain),
-                    enabled: true,
-                    domain,
-                    root_path: pma.clone(),
-                    document_root: pma.clone(),
-                    php_version,
-                    framework: FrameworkKind::PhpMyAdmin,
-                    origin: SiteOrigin::SystemBuiltin,
-                    composer_php_constraint: None,
-                },
-            );
-        }
+                .unwrap_or(preferred_php)
+        };
+        let name = if pma.standalone {
+            match &pma.version {
+                Some(v) => format!("phpMyAdmin {v} (Bird Standalone)"),
+                None => "phpMyAdmin (Bird Standalone)".to_string(),
+            }
+        } else {
+            "phpMyAdmin (XAMPP Fallback)".to_string()
+        };
+        sites_by_domain.insert(
+            domain.clone(),
+            SiteEntry {
+                id: domain.clone(),
+                name,
+                in_hosts: hosts_domains.contains(&domain),
+                enabled: true,
+                domain,
+                root_path: pma.path.clone(),
+                document_root: pma.path.clone(),
+                php_version,
+                framework: FrameworkKind::PhpMyAdmin,
+                origin: SiteOrigin::SystemBuiltin,
+                composer_php_constraint: None,
+            },
+        );
     }
 
     (sites_by_domain.into_values().collect(), all_park_paths)
@@ -474,5 +583,21 @@ mod tests {
     fn sanitizes_domain_labels_cleanly() {
         assert_eq!(sanitize_domain_label("Project Fanpage"), "project-fanpage");
         assert_eq!(sanitize_domain_label("superdong-be"), "superdong-be");
+    }
+
+    #[test]
+    fn extracts_xampp_root_from_service_image_paths() {
+        assert_eq!(
+            xampp_root_from_service_image(
+                r"D:\hieubkav\downloads\xampp\mysql\bin\mysqld.exe --defaults-file=d:\hieubkav\downloads\xampp\mysql\bin\my.ini mysql"
+            ),
+            Some(PathBuf::from(r"D:\hieubkav\downloads\xampp"))
+        );
+        assert_eq!(
+            xampp_root_from_service_image(
+                r#""D:\hieubkav\downloads\xampp\apache\bin\httpd.exe" -k runservice"#
+            ),
+            Some(PathBuf::from(r"D:\hieubkav\downloads\xampp"))
+        );
     }
 }

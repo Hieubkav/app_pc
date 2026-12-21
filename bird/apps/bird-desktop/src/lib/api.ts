@@ -12,6 +12,7 @@ import type {
   PhpVersion,
   RuntimeSnapshot,
   SqlQueryResult,
+  SqlTransferResult,
   TableRowsPage,
   TableSummary,
   TelemetryPoint,
@@ -36,6 +37,7 @@ export const birdApi = {
   addManualSite: (name: string, rootPath: string, phpVersion: PhpVersion) =>
     invoke<RuntimeSnapshot>("add_manual_site", { name, rootPath, phpVersion }),
   rescanSites: () => invoke<RuntimeSnapshot>("rescan_sites"),
+  installPhpMyAdmin: () => invoke<RuntimeSnapshot>("install_phpmyadmin"),
   syncHosts: () => invoke<[number, RuntimeSnapshot]>("sync_hosts"),
   startMysql: () => invoke<RuntimeSnapshot>("start_mysql"),
   stopMysql: () => invoke<RuntimeSnapshot>("stop_mysql"),
@@ -63,8 +65,20 @@ export const birdApi = {
   dbExecuteSql: (database: string | null, sql: string) =>
     invoke<SqlQueryResult>("db_execute_sql", { database, sql }),
   dbCreateDatabase: (name: string) => invoke<void>("db_create_database", { name }),
+  dbDropDatabase: (name: string) => invoke<void>("db_drop_database", { name }),
   dbBackupDatabase: (database: string) =>
     invoke<string>("db_backup_database", { database }),
+  dbExportDatabase: (database: string, destPath?: string | null) =>
+    invoke<SqlTransferResult>("db_export_database", {
+      database,
+      destPath: destPath ?? null,
+    }),
+  dbExportDatabaseWithDialog: (database: string) =>
+    invoke<SqlTransferResult | null>("db_export_database_with_dialog", { database }),
+  dbImportSqlFile: (database: string, sqlPath: string) =>
+    invoke<SqlTransferResult>("db_import_sql_file", { database, sqlPath }),
+  dbImportSqlWithDialog: (database: string) =>
+    invoke<SqlTransferResult | null>("db_import_sql_with_dialog", { database }),
   dbGetSchemaGraph: (database: string) =>
     invoke<DatabaseSchemaGraph>("db_get_schema_graph", { database }),
   phpIniRead: (version: PhpVersion) =>

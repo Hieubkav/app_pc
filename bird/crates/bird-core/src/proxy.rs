@@ -145,7 +145,16 @@ async fn handle_request(
 
     let result = match site_opt {
         None => {
-            if raw_path == "/" || raw_path == "/_bird/health" {
+            if raw_path == "/phpmyadmin" {
+                Ok((
+                    StatusCode::FOUND,
+                    vec![("Location".to_string(), "/phpmyadmin/".to_string())],
+                    Vec::new(),
+                    None,
+                    true,
+                    "phpmyadmin".to_string(),
+                ))
+            } else if raw_path == "/" || raw_path == "/_bird/health" {
                 let html = render_bird_landing(&ctx.sites.read(), ctx.port);
                 Ok((
                     StatusCode::OK,
@@ -272,7 +281,11 @@ fn resolve_site(
         }
     }
 
-    if raw_path == "/phpmyadmin" || raw_path.starts_with("/phpmyadmin/") {
+    if raw_path == "/phpmyadmin" {
+        return (None, raw_path.to_string(), String::new());
+    }
+
+    if raw_path.starts_with("/phpmyadmin/") {
         if let Some(pma) = sites
             .iter()
             .find(|s| s.framework == FrameworkKind::PhpMyAdmin)
@@ -309,6 +322,27 @@ async fn serve_site_request(
     let doc_root = &site.document_root;
     let rel_path = sanitize_relative_path(effective_path);
     let candidate = doc_root.join(&rel_path);
+
+    if site.framework == FrameworkKind::PhpMyAdmin
+        && effective_path.ends_with("/cross_framing_protection.js")
+    {
+        let js = b"(function(){var s=document.getElementById('cfs-style');if(s&&s.parentNode){s.parentNode.removeChild(s);}})();";
+        return Ok((
+            StatusCode::OK,
+            vec![
+                (
+                    "Content-Type".to_string(),
+                    "application/javascript; charset=utf-8".to_string(),
+                ),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+                ("X-Served-By".to_string(), "Bird-PMA-Frame".to_string()),
+            ],
+            js.to_vec(),
+            None,
+            true,
+            site.name.clone(),
+        ));
+    }
 
     if candidate.is_file() && !is_php_file(&candidate) {
         let content = tokio::fs::read(&candidate)
@@ -386,8 +420,27 @@ async fn serve_site_request(
             "HTTP_{}",
             name.as_str().to_ascii_uppercase().replace('-', "_")
         );
-        params.insert(key, val_str.to_string());
+        let sep = if key == "HTTP_COOKIE" { "; " } else { ", " };
+        params
+            .entry(key)
+            .and_modify(|existing| {
+                existing.push_str(sep);
+                existing.push_str(val_str);
+            })
+            .or_insert_with(|| val_str.to_string());
     }
+
+    let is_cross_site_embed = site.framework == FrameworkKind::PhpMyAdmin
+        && (parts
+            .headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
+            || parts
+                .headers
+                .get("sec-fetch-dest")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("iframe")));
 
     let worker_addr = ctx.php_pools.acquire_worker(site.php_version)?;
     let fcgi_res = execute_fastcgi(
@@ -407,6 +460,16 @@ async fn serve_site_request(
     }
 
     let mut headers = fcgi_res.headers;
+    if site.framework == FrameworkKind::PhpMyAdmin {
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-frame-options"));
+        if is_cross_site_embed {
+            for (k, v) in &mut headers {
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    *v = relax_cookie_for_local_iframe(v);
+                }
+            }
+        }
+    }
     headers.push((
         "X-Powered-By-Bird".to_string(),
         format!("Bird-Rust/0.1 PHP/{}", site.php_version),
@@ -476,6 +539,32 @@ fn sanitize_relative_path(url_path: &str) -> PathBuf {
 fn is_php_file(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("php"))
+}
+
+fn relax_cookie_for_local_iframe(cookie: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut has_secure = false;
+    let mut has_samesite = false;
+    for raw in cookie.split(';') {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("samesite=") {
+            parts.push("SameSite=None".to_string());
+            has_samesite = true;
+        } else {
+            if lower == "secure" {
+                has_secure = true;
+            }
+            parts.push(trimmed.to_string());
+        }
+    }
+    if !has_samesite {
+        parts.push("SameSite=None".to_string());
+    }
+    if !has_secure {
+        parts.push("Secure".to_string());
+    }
+    parts.join("; ")
 }
 
 fn normalize_php_path(path: &Path) -> String {

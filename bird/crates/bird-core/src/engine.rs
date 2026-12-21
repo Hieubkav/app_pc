@@ -13,11 +13,15 @@ use crate::php_ini::{
     update_quick_settings_in_file,
 };
 use crate::php_pool::PhpPoolManager;
+use crate::phpmyadmin::{
+    ensure_standalone_config, install_standalone_phpmyadmin, resolve_phpmyadmin,
+};
 use crate::proxy::{LogCallback, ProxyHandle, TraceCallback, start_http_proxy};
 use crate::types::{
     BirdEvent, ColumnMeta, DatabaseSchemaGraph, DatabaseSummary, HttpTrace, LogEntry, LogLevel,
     PhpIniProfile, PhpInstallation, PhpQuickSettings, PhpVersion, PortConflict, ProxyStatus,
-    RuntimeSnapshot, SiteEntry, SqlQueryResult, TableRowsPage, TableSummary, TelemetryPoint,
+    RuntimeSnapshot, SiteEntry, SqlQueryResult, SqlTransferResult, TableRowsPage, TableSummary,
+    TelemetryPoint,
 };
 use anyhow::{Result, anyhow};
 use chrono::Utc;
@@ -91,9 +95,16 @@ impl BirdEngine {
                 let _ = log_tx.send(BirdEvent::Log(entry));
             });
 
+        let _ = ensure_standalone_config(
+            &runtime_dir,
+            config.mysql_port,
+            &config.mysql_user,
+            &config.mysql_password,
+        );
+        let pma_loc = resolve_phpmyadmin(&runtime_dir, xampp.as_ref());
         let hosts_domains = read_mapped_domains(&windows_hosts_path());
         let (sites_vec, park_paths_vec) =
-            discover_sites(&config, &php_installs, xampp.as_ref(), &hosts_domains);
+            discover_sites(&config, &php_installs, pma_loc.as_ref(), &hosts_domains);
 
         let php_pools = Arc::new(PhpPoolManager::new(
             php_installs.clone(),
@@ -249,11 +260,13 @@ impl BirdEngine {
             .find(|c| c.port == 80)
             .map(|c| c.process_name.clone());
 
-        let phpmyadmin_available = self
-            .xampp
+        let pma_loc = resolve_phpmyadmin(&self.runtime_dir, self.xampp.as_ref());
+        let phpmyadmin_available = pma_loc.is_some();
+        let phpmyadmin_standalone = pma_loc.as_ref().is_some_and(|p| p.standalone);
+        let phpmyadmin_version = pma_loc.as_ref().and_then(|p| p.version.clone());
+        let phpmyadmin_path = pma_loc
             .as_ref()
-            .and_then(|x| x.phpmyadmin_dir.as_ref())
-            .is_some();
+            .map(|p| p.path.to_string_lossy().to_string());
         let phpmyadmin_url = if active_port == 80 {
             "http://127.0.0.1/phpmyadmin/".to_string()
         } else {
@@ -274,6 +287,9 @@ impl BirdEngine {
             sites: self.sites.read().clone(),
             park_paths: self.park_paths.read().clone(),
             phpmyadmin_available,
+            phpmyadmin_standalone,
+            phpmyadmin_version,
+            phpmyadmin_path,
             phpmyadmin_url,
             port_conflicts,
             recent_traces: self.traces.lock().iter().cloned().collect(),
@@ -561,14 +577,40 @@ impl BirdEngine {
     pub fn rescan_sites(&self) -> RuntimeSnapshot {
         let cfg = self.config.read().clone();
         let php_installs = discover_php_installations(&self.runtime_dir);
+        let pma_loc = resolve_phpmyadmin(&self.runtime_dir, self.xampp.as_ref());
         let hosts_domains = read_mapped_domains(&windows_hosts_path());
-        let (sites_vec, park_vec) =
-            discover_sites(&cfg, &php_installs, self.xampp.as_ref(), &hosts_domains);
+        let (sites_vec, park_paths_vec) =
+            discover_sites(&cfg, &php_installs, pma_loc.as_ref(), &hosts_domains);
         *self.sites.write() = sites_vec;
-        *self.park_paths.write() = park_vec;
+        *self.park_paths.write() = park_paths_vec;
         let snap = self.snapshot();
         self.emit_snapshot();
         snap
+    }
+
+    pub fn install_standalone_phpmyadmin(&self) -> Result<RuntimeSnapshot> {
+        let cfg = self.config.read().clone();
+        self.push_log(
+            "phpmyadmin",
+            LogLevel::Info,
+            "Đang tải và cài đặt phpMyAdmin độc lập cho Bird...".to_string(),
+        );
+        let loc = install_standalone_phpmyadmin(
+            &self.runtime_dir,
+            cfg.mysql_port,
+            &cfg.mysql_user,
+            &cfg.mysql_password,
+        )?;
+        self.push_log(
+            "phpmyadmin",
+            LogLevel::Info,
+            format!(
+                "Đã cài đặt phpMyAdmin {} độc lập tại {}",
+                loc.version.as_deref().unwrap_or("latest"),
+                loc.path.display()
+            ),
+        );
+        Ok(self.rescan_sites())
     }
 
     pub fn sync_hosts(&self) -> Result<(usize, RuntimeSnapshot)> {
@@ -702,12 +744,39 @@ impl BirdEngine {
     }
 
     pub async fn db_create_database(&self, name: &str) -> Result<()> {
-        self.mysql.create_database(name).await
+        self.mysql.create_database(name).await?;
+        self.emit_snapshot();
+        Ok(())
+    }
+
+    pub async fn db_drop_database(&self, name: &str) -> Result<()> {
+        self.mysql.drop_database(name).await?;
+        self.emit_snapshot();
+        Ok(())
     }
 
     pub fn db_backup_database(&self, database: &str) -> Result<String> {
         let p = self.mysql.backup_database(database)?;
         Ok(p.to_string_lossy().to_string())
+    }
+
+    pub fn db_export_database(
+        &self,
+        database: &str,
+        dest_path: Option<PathBuf>,
+    ) -> Result<SqlTransferResult> {
+        self.mysql
+            .export_database_to_path(database, dest_path.as_deref())
+    }
+
+    pub fn db_import_sql_file(
+        &self,
+        database: &str,
+        sql_path: PathBuf,
+    ) -> Result<SqlTransferResult> {
+        let res = self.mysql.import_sql_file(database, &sql_path)?;
+        self.emit_snapshot();
+        Ok(res)
     }
 
     pub async fn db_get_schema_graph(&self, database: &str) -> Result<DatabaseSchemaGraph> {

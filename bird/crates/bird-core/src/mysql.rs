@@ -2,7 +2,7 @@ use crate::discovery::XamppDiscovery;
 use crate::types::{
     ColumnMeta, DatabaseSchemaGraph, DatabaseSummary, LogLevel, MysqlMode, MysqlStatus,
     SchemaColumnNode, SchemaEdgeKind, SchemaRelationEdge, SchemaTableNode, SqlQueryResult,
-    TableRowsPage, TableSummary,
+    SqlTransferResult, TableRowsPage, TableSummary,
 };
 use anyhow::{Context, Result, anyhow};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -115,12 +115,19 @@ impl MysqlGuardian {
         }
 
         let (version, binary_path, data_dir, db_count) = match &self.xampp {
-            Some(x) => (
-                x.mysql_version.clone(),
-                x.mysqld_exe.clone(),
-                x.mysql_data_dir.clone(),
-                x.database_dirs.len(),
-            ),
+            Some(x) => {
+                let live_count = x
+                    .mysql_data_dir
+                    .as_ref()
+                    .and_then(|dir| count_user_databases_in_dir(dir))
+                    .unwrap_or(x.database_dirs.len());
+                (
+                    x.mysql_version.clone(),
+                    x.mysqld_exe.clone(),
+                    x.mysql_data_dir.clone(),
+                    live_count,
+                )
+            }
             None => (None, None, None, 0),
         };
 
@@ -641,20 +648,126 @@ impl MysqlGuardian {
         Ok(())
     }
 
+    pub async fn drop_database(&self, name: &str) -> Result<()> {
+        let trimmed = name.trim();
+        if is_system_database(trimmed) {
+            return Err(anyhow!(
+                "Không được phép xoá database hệ thống '{trimmed}'."
+            ));
+        }
+        let safe = quote_ident(trimmed)?;
+        let sql = format!("DROP DATABASE {safe}");
+        self.execute_sql(None, &sql).await?;
+        (self.on_log)(
+            "mysql",
+            LogLevel::Warn,
+            format!("Đã xoá database '{trimmed}'"),
+        );
+        Ok(())
+    }
+
+    fn resolve_mysql_tool(&self, exe_name: &str) -> Result<PathBuf> {
+        if let Some(xampp) = &self.xampp {
+            if exe_name.eq_ignore_ascii_case("mysql.exe") {
+                if let Some(p) = &xampp.mysql_exe {
+                    if p.exists() {
+                        return Ok(p.clone());
+                    }
+                }
+            } else if exe_name.eq_ignore_ascii_case("mysqldump.exe") {
+                if let Some(p) = &xampp.mysqldump_exe {
+                    if p.exists() {
+                        return Ok(p.clone());
+                    }
+                }
+            }
+            let direct = xampp.root.join("mysql").join("bin").join(exe_name);
+            if direct.exists() {
+                return Ok(direct);
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(exe_name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        let extra_roots = [
+            self.runtime_dir.join("mysql").join("bin"),
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files\MySQL"),
+            PathBuf::from(r"C:\laragon\bin\mysql"),
+            PathBuf::from(r"D:\laragon\bin\mysql"),
+        ];
+        for root in &extra_roots {
+            let direct = root.join(exe_name);
+            if direct.is_file() {
+                return Ok(direct);
+            }
+            if let Ok(entries) = fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    let dir = entry.path();
+                    if !dir.is_dir() {
+                        continue;
+                    }
+                    let name_lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name_lower.contains("mariadb") || name_lower.contains("mysql") {
+                        let cand = dir.join("bin").join(exe_name);
+                        if cand.is_file() {
+                            return Ok(cand);
+                        }
+                    }
+                }
+            }
+        }
+        Err(anyhow!(
+            "Không tìm thấy {exe_name} trong XAMPP, MariaDB/MySQL, Laragon hoặc PATH hệ thống."
+        ))
+    }
+
     pub fn backup_database(&self, database: &str) -> Result<PathBuf> {
+        let res = self.export_database_to_path(database, None)?;
+        Ok(PathBuf::from(res.file_path))
+    }
+
+    pub fn export_database_to_path(
+        &self,
+        database: &str,
+        dest_path: Option<&Path>,
+    ) -> Result<SqlTransferResult> {
         let _ = quote_ident(database)?;
-        let dump_exe = self
-            .xampp
-            .as_ref()
-            .and_then(|x| x.mysqldump_exe.as_ref())
-            .ok_or_else(|| anyhow!("Không tìm thấy mysqldump.exe trong XAMPP"))?;
+        if !is_tcp_open(self.port) {
+            return Err(anyhow!(
+                "MariaDB chưa chạy trên cổng {}. Hãy bật MariaDB trước khi export.",
+                self.port
+            ));
+        }
+        let started = Instant::now();
+        let dump_exe = self.resolve_mysql_tool("mysqldump.exe")?;
 
-        let backup_dir = self.runtime_dir.join("backups");
-        fs::create_dir_all(&backup_dir)?;
-        let stamp = Utc::now().format("%Y%m%d_%H%M%S");
-        let file_path = backup_dir.join(format!("{database}_{stamp}.sql"));
+        let file_path = match dest_path {
+            Some(p) => {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                p.to_path_buf()
+            }
+            None => {
+                let backup_dir = self.runtime_dir.join("backups");
+                fs::create_dir_all(&backup_dir)?;
+                let stamp = Utc::now().format("%Y%m%d_%H%M%S");
+                backup_dir.join(format!("{database}_{stamp}.sql"))
+            }
+        };
 
-        let mut cmd = Command::new(dump_exe);
+        let out_file = fs::File::create(&file_path)
+            .with_context(|| format!("Không thể tạo file xuất SQL: {}", file_path.display()))?;
+
+        let mut cmd = Command::new(&dump_exe);
         cmd.arg("-h")
             .arg("127.0.0.1")
             .arg("-P")
@@ -664,25 +777,115 @@ impl MysqlGuardian {
         if !self.password.is_empty() {
             cmd.arg(format!("-p{}", self.password));
         }
-        cmd.arg("--single-transaction")
+        cmd.arg("--default-character-set=utf8mb4")
+            .arg("--single-transaction")
+            .arg("--add-drop-table")
             .arg("--routines")
             .arg("--triggers")
-            .arg(database);
+            .arg("--hex-blob")
+            .arg(database)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(out_file))
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
         let output = cmd.output().context("Chạy mysqldump thất bại")?;
         if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!("mysqldump lỗi: {err}"));
+            let _ = fs::remove_file(&file_path);
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(anyhow!("Export SQL (mysqldump) lỗi: {err}"));
         }
-        fs::write(&file_path, &output.stdout)?;
+
+        let bytes = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
+        let duration_ms = started.elapsed().as_millis() as u64;
         (self.on_log)(
             "mysql",
             LogLevel::Info,
-            format!("Đã backup database '{database}' -> {}", file_path.display()),
+            format!(
+                "Đã export database '{database}' -> {} ({bytes} bytes, {duration_ms}ms)",
+                file_path.display()
+            ),
         );
-        Ok(file_path)
+        Ok(SqlTransferResult {
+            database: database.to_string(),
+            file_path: file_path.to_string_lossy().to_string(),
+            bytes,
+            duration_ms,
+        })
+    }
+
+    pub fn import_sql_file(&self, database: &str, sql_path: &Path) -> Result<SqlTransferResult> {
+        let _ = quote_ident(database)?;
+        if is_system_database(database.trim()) {
+            return Err(anyhow!(
+                "Không nên import trực tiếp vào database hệ thống '{database}'."
+            ));
+        }
+        if !is_tcp_open(self.port) {
+            return Err(anyhow!(
+                "MariaDB chưa chạy trên cổng {}. Hãy bật MariaDB trước khi import.",
+                self.port
+            ));
+        }
+        if !sql_path.is_file() {
+            return Err(anyhow!(
+                "File SQL không tồn tại: {}",
+                sql_path.display()
+            ));
+        }
+
+        let started = Instant::now();
+        let bytes = fs::metadata(sql_path).map(|m| m.len()).unwrap_or(0);
+        let mysql_exe = self.resolve_mysql_tool("mysql.exe")?;
+        let in_file = fs::File::open(sql_path)
+            .with_context(|| format!("Không mở được file SQL: {}", sql_path.display()))?;
+
+        let mut cmd = Command::new(&mysql_exe);
+        cmd.arg("-h")
+            .arg("127.0.0.1")
+            .arg("-P")
+            .arg(self.port.to_string())
+            .arg("-u")
+            .arg(&self.user);
+        if !self.password.is_empty() {
+            cmd.arg(format!("-p{}", self.password));
+        }
+        cmd.arg("--default-character-set=utf8mb4")
+            .arg(database)
+            .stdin(Stdio::from(in_file))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = cmd.output().context("Chạy mysql.exe import thất bại")?;
+        if !output.status.success() {
+            let err_raw = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let err_short = if err_raw.chars().count() > 600 {
+                let s: String = err_raw.chars().take(600).collect();
+                format!("{s}...")
+            } else {
+                err_raw
+            };
+            return Err(anyhow!("Import SQL lỗi: {err_short}"));
+        }
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        (self.on_log)(
+            "mysql",
+            LogLevel::Info,
+            format!(
+                "Đã import {} ({bytes} bytes) vào database '{database}' ({duration_ms}ms)",
+                sql_path.display()
+            ),
+        );
+        Ok(SqlTransferResult {
+            database: database.to_string(),
+            file_path: sql_path.to_string_lossy().to_string(),
+            bytes,
+            duration_ms,
+        })
     }
 
     pub async fn get_schema_graph(&self, database: &str) -> Result<DatabaseSchemaGraph> {
@@ -845,6 +1048,27 @@ impl Drop for MysqlGuardian {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+fn is_system_database(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "information_schema" | "mysql" | "performance_schema" | "phpmyadmin" | "sys"
+    )
+}
+
+fn count_user_databases_in_dir(data_dir: &Path) -> Option<usize> {
+    let entries = fs::read_dir(data_dir).ok()?;
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        if entry.path().is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !is_system_database(&name) {
+                count += 1;
+            }
+        }
+    }
+    Some(count)
 }
 
 fn quote_ident(name: &str) -> Result<String> {

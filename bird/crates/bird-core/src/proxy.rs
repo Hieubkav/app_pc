@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -26,11 +26,17 @@ pub type LogCallback = Arc<dyn Fn(&str, LogLevel, String) + Send + Sync>;
 
 pub struct ProxyHandle {
     pub port: u16,
+    alive: Arc<AtomicBool>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl ProxyHandle {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
     pub fn stop(mut self) {
+        self.alive.store(false, Ordering::Relaxed);
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -62,6 +68,8 @@ pub async fn start_http_proxy(
         .with_context(|| format!("Không mở được cổng HTTP {port} (có thể đang bị ứng dụng khác chiếm)"))?;
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let alive = Arc::new(AtomicBool::new(true));
+    let loop_alive = Arc::clone(&alive);
     let ctx = Arc::new(ProxyContext {
         port,
         sites,
@@ -108,10 +116,12 @@ pub async fn start_http_proxy(
                 }
             }
         }
+        loop_alive.store(false, Ordering::Relaxed);
     });
 
     Ok(ProxyHandle {
         port,
+        alive,
         shutdown_tx: Some(shutdown_tx),
     })
 }

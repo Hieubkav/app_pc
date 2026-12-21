@@ -64,7 +64,22 @@ export function App() {
             );
           },
           onTelemetry: (pt) => {
-            if (mounted) setTelemetry((prev) => [...prev.slice(-59), pt]);
+            if (!mounted) return;
+            setTelemetry((prev) => [...prev.slice(-59), pt]);
+            setSnapshot((prev) => {
+              if (!prev) return prev;
+              if (
+                prev.proxy.running === pt.proxy_running &&
+                prev.mysql.mode === pt.mysql_mode
+              ) {
+                return prev;
+              }
+              return {
+                ...prev,
+                proxy: { ...prev.proxy, running: pt.proxy_running },
+                mysql: { ...prev.mysql, mode: pt.mysql_mode },
+              };
+            });
           },
           onLog: (entry) => {
             if (mounted) setLogs((prev) => [...prev.slice(-299), entry]);

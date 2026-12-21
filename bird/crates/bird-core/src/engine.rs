@@ -185,7 +185,12 @@ impl BirdEngine {
                 let mem_total_mb = sys.total_memory() / (1024 * 1024);
                 let active_php_workers = engine.php_pools.total_running_workers();
                 let mysql_mode = engine.mysql.refresh_status().mode;
-                let proxy_port = engine.proxy_handle.lock().as_ref().map(|h| h.port);
+                let proxy_port = engine
+                    .proxy_handle
+                    .lock()
+                    .as_ref()
+                    .filter(|h| h.is_alive())
+                    .map(|h| h.port);
                 let proxy_running = proxy_port.is_some();
 
                 if tick_count % 3 == 1 {
@@ -247,11 +252,12 @@ impl BirdEngine {
     pub fn snapshot(&self) -> RuntimeSnapshot {
         let cfg = self.config.read().clone();
         let proxy_guard = self.proxy_handle.lock();
-        let proxy_running = proxy_guard.is_some();
-        let active_port = proxy_guard
+        let live_port = proxy_guard
             .as_ref()
-            .map(|h| h.port)
-            .unwrap_or(cfg.proxy_port);
+            .filter(|h| h.is_alive())
+            .map(|h| h.port);
+        let proxy_running = live_port.is_some();
+        let active_port = live_port.unwrap_or(cfg.proxy_port);
         drop(proxy_guard);
 
         let port_conflicts = self.port_conflicts.read().clone();
@@ -334,21 +340,30 @@ impl BirdEngine {
     }
 
     pub async fn start_proxy(&self, requested_port: Option<u16>) -> Result<RuntimeSnapshot> {
-        {
-            let mut guard = self.proxy_handle.lock();
-            if let Some(old) = guard.take() {
-                old.stop();
+        let existing_port = self
+            .proxy_handle
+            .lock()
+            .as_ref()
+            .filter(|h| h.is_alive())
+            .map(|h| h.port);
+
+        // If already running on the exact requested port (or any port when requested_port is None), keep it alive!
+        if let Some(cur_port) = existing_port {
+            if requested_port.is_none() || requested_port == Some(cur_port) {
+                let snap = self.snapshot();
+                self.emit_snapshot();
+                return Ok(snap);
             }
         }
 
-        let target_port = match requested_port {
-            Some(p) => p,
+        let candidates: Vec<u16> = match requested_port {
+            Some(p) => vec![p],
             None => {
                 let preferred_80 = self.config.read().preferred_port_80;
-                if preferred_80 && !is_tcp_open(80) {
-                    80
+                if preferred_80 {
+                    vec![80, 8080, 8081, 8082, 8888]
                 } else {
-                    8080
+                    vec![8080, 8081, 8082, 8888, 80]
                 }
             }
         };
@@ -386,40 +401,54 @@ impl BirdEngine {
             let _ = log_tx.send(BirdEvent::Log(entry));
         });
 
-        let handle = match start_http_proxy(
-            target_port,
-            Arc::clone(&self.sites),
-            Arc::clone(&self.php_pools),
-            Arc::clone(&self.total_requests),
-            Arc::clone(&self.active_requests),
-            Arc::clone(&on_trace),
-            Arc::clone(&on_log),
-        )
-        .await
-        {
-            Ok(h) => h,
-            Err(err) if target_port == 80 && requested_port.is_none() => {
-                self.push_log(
-                    "proxy",
-                    LogLevel::Warn,
-                    format!("Cổng 80 đang bận ({err}). Bird tự chuyển sang chế độ song song cổng 8080."),
-                );
-                start_http_proxy(
-                    8080,
-                    Arc::clone(&self.sites),
-                    Arc::clone(&self.php_pools),
-                    Arc::clone(&self.total_requests),
-                    Arc::clone(&self.active_requests),
-                    on_trace,
-                    on_log,
-                )
-                .await?
+        // Try binding the new port FIRST without killing an existing working proxy!
+        let mut bound_handle = None;
+        let mut last_err = None;
+        for &port in &candidates {
+            if requested_port.is_none() && is_tcp_open(port) {
+                continue;
             }
-            Err(err) => return Err(err),
+            match start_http_proxy(
+                port,
+                Arc::clone(&self.sites),
+                Arc::clone(&self.php_pools),
+                Arc::clone(&self.total_requests),
+                Arc::clone(&self.active_requests),
+                Arc::clone(&on_trace),
+                Arc::clone(&on_log),
+            )
+            .await
+            {
+                Ok(h) => {
+                    if requested_port.is_none() && candidates.first() == Some(&80) && port != 80 {
+                        self.push_log(
+                            "proxy",
+                            LogLevel::Warn,
+                            format!("Cổng 80 đang bận. Bird tự chuyển sang cổng dự phòng {port}."),
+                        );
+                    }
+                    bound_handle = Some(h);
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        let Some(handle) = bound_handle else {
+            self.emit_snapshot();
+            return Err(last_err.unwrap_or_else(|| {
+                anyhow!("Không tìm được cổng HTTP khả dụng để khởi chạy Bird Proxy.")
+            }));
         };
 
+        // Only stop the previous proxy AFTER the new one is safely bound
         let bound_port = handle.port;
-        *self.proxy_handle.lock() = Some(handle);
+        let old = self.proxy_handle.lock().replace(handle);
+        if let Some(old_handle) = old {
+            old_handle.stop();
+        }
         {
             let mut cfg = self.config.write();
             cfg.proxy_port = bound_port;

@@ -1,0 +1,7 @@
+/target
+/runtime
+/apps/bird-desktop/node_modules
+/apps/bird-desktop/dist
+/apps/bird-desktop/src-tauri/target
+*.log
+.DS_Store

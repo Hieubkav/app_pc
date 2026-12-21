@@ -1,0 +1,43 @@
+# Rust / Cargo build outputs
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Compiled binaries & installers
+*.exe
+*.dll
+*.lib
+*.msi
+
+# Node / Frontend / Vite
+**/node_modules/
+**/dist/
+**/dist-ssr/
+*.local
+
+# Tauri generated schemas
+**/gen/schemas/
+
+# Bundled runtimes
+bird/runtime/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.sw?

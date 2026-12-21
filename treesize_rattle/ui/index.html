@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DiskPulse — Rust Disk Analyzer</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand" id="btn-home" title="Về trang chọn ổ đĩa">
+        <svg class="brand-logo" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true">
+          <circle cx="16" cy="16" r="11" fill="none" stroke="var(--border)" stroke-width="4.5" />
+          <path d="M 16 5 A 11 11 0 0 1 27 16" fill="none" stroke="#1A73E8" stroke-width="4.5" stroke-linecap="round" />
+          <path d="M 27 16 A 11 11 0 0 1 16 27" fill="none" stroke="#34A853" stroke-width="4.5" stroke-linecap="round" />
+          <path d="M 16 27 A 11 11 0 0 1 6.8 22" fill="none" stroke="#FBBC04" stroke-width="4.5" stroke-linecap="round" />
+          <path d="M 6.8 22 A 11 11 0 0 1 13 5.4" fill="none" stroke="#EA4335" stroke-width="4.5" stroke-linecap="round" />
+          <circle cx="16" cy="16" r="3.2" fill="#1A73E8" />
+        </svg>
+        <div class="brand-text">
+          <span class="brand-name">DiskPulse</span>
+          <span class="brand-tag">Rust</span>
+        </div>
+      </div>
+
+      <div class="search-wrap">
+        <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="11" cy="11" r="8"></circle>
+          <path d="m21 21-4.3-4.3"></path>
+        </svg>
+        <input
+          id="global-search"
+          type="text"
+          placeholder="Tìm nhanh tệp hoặc thư mục đã quét... (Ctrl+K)"
+          autocomplete="off"
+          disabled
+        />
+        <button id="search-clear" class="icon-btn-sm hidden" title="Xóa tìm kiếm">✕</button>
+      </div>
+
+      <div class="topbar-actions">
+        <div id="speed-pill" class="speed-pill hidden" title="Tốc độ quét thực tế bằng lõi Rust đa luồng">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+          <span id="speed-pill-text">0 ms</span>
+        </div>
+
+        <button id="btn-rescan" class="icon-btn hidden" title="Quét lại thư mục hiện tại">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"></path>
+            <path d="M21 3v5h-5"></path>
+          </svg>
+        </button>
+
+        <button id="btn-export" class="icon-btn hidden" title="Xuất báo cáo CSV">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="7 10 12 15 17 10"></polyline>
+            <line x1="12" y1="15" x2="12" y2="3"></line>
+          </svg>
+        </button>
+
+        <button id="btn-theme" class="icon-btn" title="Chuyển giao diện Sáng / Tối">
+          <svg id="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+          <svg id="icon-sun" class="hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2"></path><path d="M12 20v2"></path>
+            <path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path>
+            <path d="M2 12h2"></path><path d="M20 12h2"></path>
+            <path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Body -->
+    <div class="workspace">
+      <!-- Left Sidebar (Google Drive style) -->
+      <aside class="sidebar">
+        <button id="btn-pick-folder" class="fab-btn">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14"></path>
+            <path d="M5 12h14"></path>
+          </svg>
+          <span>Chọn thư mục</span>
+        </button>
+
+        <nav class="nav-list" aria-label="Điều hướng chính">
+          <button class="nav-item active" data-view="drives">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect width="20" height="8" x="2" y="2" rx="2" ry="2"></rect>
+              <rect width="20" height="8" x="2" y="14" rx="2" ry="2"></rect>
+              <line x1="6" x2="6.01" y1="6" y2="6"></line>
+              <line x1="6" x2="6.01" y1="18" y2="18"></line>
+            </svg>
+            <span>Ổ đĩa máy tính</span>
+          </button>
+
+          <button class="nav-item" data-view="explorer" disabled>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path>
+            </svg>
+            <span>Cây thư mục</span>
+          </button>
+
+          <button class="nav-item" data-view="charts" disabled>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21.21 15.89A10 10 0 1 1 8 2.83"></path>
+              <path d="M22 12A10 10 0 0 0 12 2v10z"></path>
+            </svg>
+            <span>Biểu đồ & Phân loại</span>
+          </button>
+
+          <button class="nav-item" data-view="largest" disabled>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 3v18h18"></path>
+              <path d="M18 17V9"></path>
+              <path d="M13 17V5"></path>
+              <path d="M8 17v-3"></path>
+            </svg>
+            <span>Tệp lớn nhất</span>
+          </button>
+
+          <button class="nav-item" data-view="devjunk" disabled>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 6h18"></path>
+              <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path>
+              <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path>
+            </svg>
+            <span>Đề xuất xóa</span>
+            <span id="badge-devjunk" class="nav-badge hidden">0</span>
+          </button>
+
+          <button class="nav-item" data-view="duplicates" disabled>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect>
+              <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+            </svg>
+            <span>Tệp trùng lặp</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-divider"></div>
+
+        <div class="sidebar-section-title">Quét nhanh ổ đĩa</div>
+        <div id="sidebar-drives" class="sidebar-drives"></div>
+      </aside>
+
+      <!-- Main Stage -->
+      <main class="main-stage">
+        <!-- Live Scanning Overlay Banner -->
+        <section id="scan-banner" class="scan-banner hidden">
+          <div class="scan-banner-top">
+            <div class="scan-banner-info">
+              <span class="pulse-dot"></span>
+              <strong id="scan-status-title">Đang quét đa luồng bằng Rust...</strong>
+              <span id="scan-status-metrics" class="mono-muted">0 tệp · 0 B · 0 tệp/s</span>
+            </div>
+            <button id="btn-cancel-scan" class="btn-ghost-danger">Dừng quét</button>
+          </div>
+          <div class="progress-track">
+            <div class="progress-indeterminate"></div>
+          </div>
+          <div id="scan-current-path" class="scan-path-preview">Đang khởi tạo Win32 FindFirstFileExW...</div>
+        </section>
+
+        <!-- VIEW 1: Drives Home -->
+        <section id="view-drives" class="view active">
+          <div class="page-head">
+            <div>
+              <h1>Bộ nhớ trên máy tính</h1>
+              <p class="subtitle">Chọn ổ đĩa hoặc thư mục bất kỳ để phân tích dung lượng cực nhanh bằng lõi Rust đa luồng.</p>
+            </div>
+            <button id="btn-refresh-drives" class="btn-outline">Làm mới ổ đĩa</button>
+          </div>
+
+          <div id="drives-grid" class="drives-grid"></div>
+
+          <div class="quick-tips-card">
+            <div class="tip-item">
+              <span class="tip-dot" style="background:#1A73E8"></span>
+              <div>
+                <strong>Win32 Parallel Engine</strong>
+                <p>Dùng trực tiếp <code>FindFirstFileExW + LARGE_FETCH</code> kết hợp Rayon đa luồng, bỏ qua symlink trùng lặp.</p>
+              </div>
+            </div>
+            <div class="tip-item">
+              <span class="tip-dot" style="background:#34A853"></span>
+              <div>
+                <strong>Dọn rác an toàn</strong>
+                <p>Mọi thao tác xóa đều chuyển vào <strong>Thùng rác Windows</strong>, tuyệt đối không xóa vĩnh viễn.</p>
+              </div>
+            </div>
+            <div class="tip-item">
+              <span class="tip-dot" style="background:#EA4335"></span>
+              <div>
+                <strong>Tìm trùng lặp BLAKE3</strong>
+                <p>Lọc 3 tầng (Kích thước → 4KB đầu/cuối → Full BLAKE3 đa luồng) tìm file trùng cực nhanh.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: Explorer (Summary + Segmented Storage Bar + Tree + Interactive Treemap) -->
+        <section id="view-explorer" class="view hidden">
+          <!-- Compact Google Storage Overview Card -->
+          <div class="storage-card">
+            <div class="storage-card-header">
+              <div class="storage-headline">
+                <span id="sum-total-size" class="big-metric">0 GB</span>
+                <span id="sum-root-path" class="root-path-chip"></span>
+              </div>
+              <div class="storage-kpis">
+                <div class="kpi">
+                  <span class="kpi-label">Tệp</span>
+                  <strong id="sum-files" class="mono">0</strong>
+                </div>
+                <div class="kpi">
+                  <span class="kpi-label">Thư mục</span>
+                  <strong id="sum-dirs" class="mono">0</strong>
+                </div>
+                <div class="kpi">
+                  <span class="kpi-label">Thời gian</span>
+                  <strong id="sum-elapsed" class="mono text-blue">0 ms</strong>
+                </div>
+                <div class="kpi">
+                  <span class="kpi-label">Tốc độ</span>
+                  <strong id="sum-speed" class="mono text-green">0 /s</strong>
+                </div>
+              </div>
+            </div>
+
+            <!-- Google Drive Style Segmented Bar -->
+            <div id="storage-bar" class="segmented-bar"></div>
+            <div id="storage-legend" class="storage-legend"></div>
+
+            <!-- Compact 1-line Google Cleanup Suggestion Strip -->
+            <div id="cleanup-hint-bar" class="cleanup-hint-bar hidden">
+              <div class="cleanup-hint-left">
+                <span class="cleanup-hint-dot"></span>
+                <span id="cleanup-hint-text"></span>
+              </div>
+              <button id="btn-open-cleanup" class="btn-text-sm">Xem đề xuất xóa →</button>
+            </div>
+          </div>
+
+          <!-- Split Pane: Folder Tree (Left) + Squarified Treemap (Right) -->
+          <div class="explorer-split">
+            <div class="panel tree-panel">
+              <div class="panel-toolbar">
+                <div id="breadcrumbs" class="breadcrumbs"></div>
+                <div class="sort-controls">
+                  <select id="sort-select" class="select-pill" title="Sắp xếp theo">
+                    <option value="size">Dung lượng</option>
+                    <option value="files">Số tệp</option>
+                    <option value="name">Tên A–Z</option>
+                    <option value="modified">Ngày sửa</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="table-header">
+                <span class="col-name">Tên mục</span>
+                <span class="col-bar">Tỷ trọng</span>
+                <span class="col-size">Dung lượng</span>
+                <span class="col-files">Tệp</span>
+                <span class="col-actions"></span>
+              </div>
+              <div id="tree-list" class="tree-list"></div>
+            </div>
+
+            <div class="panel treemap-panel">
+              <div class="panel-toolbar">
+                <div class="panel-title-group">
+                  <span class="panel-title">Bản đồ dung lượng</span>
+                  <span id="treemap-subtitle" class="muted-sm">Click thư mục để đi sâu</span>
+                </div>
+                <button id="btn-treemap-up" class="btn-text-sm hidden">↑ Lên 1 cấp</button>
+              </div>
+              <div id="treemap-container" class="treemap-container">
+                <canvas id="treemap-canvas"></canvas>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: Charts & File Type Breakdown -->
+        <section id="view-charts" class="view hidden">
+          <div class="page-head">
+            <div>
+              <h1>Phân tích trực quan</h1>
+              <p class="subtitle">Cơ cấu chiếm dụng theo nhóm nội dung và 15 phần mở rộng (đuôi tệp) nặng nhất.</p>
+            </div>
+          </div>
+
+          <div class="charts-grid">
+            <div class="panel chart-card">
+              <div class="panel-toolbar">
+                <span class="panel-title">Tỷ trọng theo nhóm tệp</span>
+              </div>
+              <div class="donut-layout">
+                <div id="donut-chart" class="donut-wrap"></div>
+                <div id="donut-legend" class="donut-legend"></div>
+              </div>
+            </div>
+
+            <div class="panel chart-card">
+              <div class="panel-toolbar">
+                <span class="panel-title">Top 15 đuôi tệp tốn dung lượng nhất</span>
+              </div>
+              <div id="ext-bars" class="ext-bars"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: Largest Files -->
+        <section id="view-largest" class="view hidden">
+          <div class="page-head">
+            <div>
+              <h1>Top 200 tệp lớn nhất</h1>
+              <p class="subtitle">Phát hiện ngay các tệp đơn lẻ chiếm nhiều dung lượng nhất để xử lý nhanh.</p>
+            </div>
+            <div id="largest-filters" class="filter-pills"></div>
+          </div>
+
+          <div class="panel list-panel">
+            <div class="table-header largest-header">
+              <span class="col-name">Tệp & Đường dẫn</span>
+              <span class="col-cat">Phân loại</span>
+              <span class="col-size">Dung lượng</span>
+              <span class="col-actions"></span>
+            </div>
+            <div id="largest-list" class="scroll-list"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: Smart Folder Cleanup Advisor -->
+        <section id="view-devjunk" class="view hidden">
+          <div class="page-head">
+            <div>
+              <h1>Đề xuất xóa thư mục</h1>
+              <p id="devjunk-subtitle" class="subtitle">Tự động phân loại thư mục an toàn xóa (rác Dev, cache, thư mục rỗng) và mục nên kiểm tra.</p>
+            </div>
+            <div class="head-actions">
+              <button id="btn-devjunk-select-safe" class="btn-outline">Chọn tất cả mục An toàn</button>
+              <button id="btn-devjunk-delete" class="btn-danger" disabled>Xóa mục đã chọn vào Thùng rác</button>
+            </div>
+          </div>
+
+          <div id="cleanup-filters" class="filter-pills"></div>
+
+          <div class="panel list-panel">
+            <div class="table-header devjunk-header">
+              <span class="col-check"></span>
+              <span class="col-name">Thư mục & Lý do đề xuất</span>
+              <span class="col-cat">Mức độ an toàn</span>
+              <span class="col-size">Dung lượng</span>
+              <span class="col-actions"></span>
+            </div>
+            <div id="devjunk-list" class="scroll-list"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 6: Duplicate Finder (BLAKE3) -->
+        <section id="view-duplicates" class="view hidden">
+          <div class="page-head">
+            <div>
+              <h1>Tìm tệp trùng lặp (BLAKE3)</h1>
+              <p id="dup-subtitle" class="subtitle">Quét 3 tầng đa luồng bằng thuật toán băm BLAKE3 để xác minh trùng khớp 100% nội dung.</p>
+            </div>
+            <div class="head-actions">
+              <select id="dup-min-size" class="select-pill" title="Kích thước tối thiểu">
+                <option value="1">Từ 1 MB trở lên</option>
+                <option value="5">Từ 5 MB trở lên</option>
+                <option value="20">Từ 20 MB trở lên</option>
+                <option value="100">Từ 100 MB trở lên</option>
+              </select>
+              <button id="btn-run-dup" class="btn-primary">Quét trùng lặp ngay</button>
+            </div>
+          </div>
+
+          <div id="dup-summary-bar" class="dup-summary-bar hidden">
+            <div id="dup-summary-text"></div>
+            <div class="head-actions">
+              <button id="btn-dup-smart-select" class="btn-outline">Giữ bản mới nhất, chọn bản thừa</button>
+              <button id="btn-dup-delete" class="btn-danger" disabled>Xóa bản thừa vào Thùng rác</button>
+            </div>
+          </div>
+
+          <div id="dup-list" class="dup-list">
+            <div class="empty-state">
+              <p>Bấm <strong>Quét trùng lặp ngay</strong> để chạy bộ đối chiếu BLAKE3 đa luồng trên dữ liệu vừa quét.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 7: Search Results Overlay View -->
+        <section id="view-search" class="view hidden">
+          <div class="page-head">
+            <div>
+              <h1 id="search-heading">Kết quả tìm kiếm</h1>
+              <p id="search-sub" class="subtitle">Tìm tức thì trên toàn bộ cây chỉ mục trong RAM.</p>
+            </div>
+            <button id="btn-close-search" class="btn-outline">Quay lại</button>
+          </div>
+          <div class="panel list-panel">
+            <div class="table-header largest-header">
+              <span class="col-name">Tên & Đường dẫn</span>
+              <span class="col-cat">Loại</span>
+              <span class="col-size">Dung lượng</span>
+              <span class="col-actions"></span>
+            </div>
+            <div id="search-list" class="scroll-list"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Floating Tooltip for Treemap -->
+  <div id="treemap-tooltip" class="treemap-tooltip hidden"></div>
+
+  <!-- Clean Material 3 Confirm Modal -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h2 id="modal-title">Xác nhận xóa vào Thùng rác</h2>
+      <p id="modal-desc"></p>
+      <div class="modal-actions">
+        <button id="modal-cancel" class="btn-outline">Hủy</button>
+        <button id="modal-confirm" class="btn-danger">Chuyển vào Thùng rác</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="charts.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

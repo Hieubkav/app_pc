@@ -336,7 +336,43 @@ async fn serve_site_request(
     if site.framework == FrameworkKind::PhpMyAdmin
         && effective_path.ends_with("/cross_framing_protection.js")
     {
-        let js = b"(function(){var s=document.getElementById('cfs-style');if(s&&s.parentNode){s.parentNode.removeChild(s);}})();";
+        let js = br#"(function(){
+var s=document.getElementById('cfs-style');
+if(s&&s.parentNode){s.parentNode.removeChild(s);}
+if(window.parent&&window.parent!==window){
+var lastSig='';
+function emitNav(){
+try{
+var u=new URL(window.location.href);
+var p=u.searchParams;
+var db=p.get('db')||'';
+var table=p.get('table')||'';
+var route=p.get('route')||'';
+if(!db&&window.CommonParams&&typeof window.CommonParams.get==='function'){
+var cpRoute=route||'';
+if(cpRoute&&cpRoute!=='/'&&cpRoute.indexOf('/server')!==0&&cpRoute!=='/export'&&cpRoute!=='/import'){
+db=window.CommonParams.get('db')||'';
+table=window.CommonParams.get('table')||'';
+}
+}
+var sig=u.href+'|'+db+'|'+table+'|'+route;
+if(sig!==lastSig){
+lastSig=sig;
+window.parent.postMessage({type:'bird-pma-nav',url:u.href,db:db||null,table:table||null,route:route||null},'*');
+}
+}catch(_e){}
+}
+var origPush=history.pushState;
+if(origPush){history.pushState=function(){var r=origPush.apply(this,arguments);emitNav();return r;};}
+var origReplace=history.replaceState;
+if(origReplace){history.replaceState=function(){var r=origReplace.apply(this,arguments);emitNav();return r;};}
+window.addEventListener('popstate',emitNav);
+window.addEventListener('hashchange',emitNav);
+document.addEventListener('DOMContentLoaded',emitNav);
+emitNav();
+setInterval(emitNav,500);
+}
+})();"#;
         return Ok((
             StatusCode::OK,
             vec![

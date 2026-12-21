@@ -8,7 +8,7 @@ use bird_core::{
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use tauri::{Emitter, Manager, State, WindowEvent};
+use tauri::{Emitter, State, WindowEvent};
 
 #[cfg(windows)]
 mod win_dialog {
@@ -685,7 +685,61 @@ fn main() {
                 }
             });
 
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(win_cfg) = app.config().app.windows.first() {
+                let dl_handle = app.handle().clone();
+                let window = tauri::WebviewWindowBuilder::from_config(app.handle(), win_cfg)?
+                    .on_download(move |_webview, event| {
+                        match event {
+                            tauri::webview::DownloadEvent::Requested { url, destination } => {
+                                let file_name = destination
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("export.sql")
+                                    .to_string();
+                                let _ = dl_handle.emit(
+                                    "bird:download",
+                                    serde_json::json!({
+                                        "stage": "started",
+                                        "filename": file_name,
+                                        "path": destination.to_string_lossy().to_string(),
+                                        "url": url.to_string(),
+                                    }),
+                                );
+                            }
+                            tauri::webview::DownloadEvent::Finished { url, path, success } => {
+                                let path_str = path
+                                    .as_ref()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                let file_name = path
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("export.sql")
+                                    .to_string();
+                                let bytes = path
+                                    .as_ref()
+                                    .and_then(|p| std::fs::metadata(p).ok())
+                                    .map(|m| m.len())
+                                    .unwrap_or(0);
+                                let _ = dl_handle.emit(
+                                    "bird:download",
+                                    serde_json::json!({
+                                        "stage": "finished",
+                                        "filename": file_name,
+                                        "path": path_str,
+                                        "url": url.to_string(),
+                                        "success": success,
+                                        "bytes": bytes,
+                                    }),
+                                );
+                            }
+                            _ => {}
+                        }
+                        true
+                    })
+                    .build()?;
+
                 let close_engine = Arc::clone(&shutdown_engine);
                 window.on_window_event(move |event| {
                     if let WindowEvent::Destroyed = event {

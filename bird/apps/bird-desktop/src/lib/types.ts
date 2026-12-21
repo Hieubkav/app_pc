@@ -130,6 +130,15 @@ export interface BirdEventEnvelope<T> {
   payload: T;
 }
 
+export interface DownloadProgressEvent {
+  stage: "started" | "finished";
+  filename: string;
+  path: string;
+  url: string;
+  success?: boolean;
+  bytes?: number;
+}
+
 export interface DatabaseSummary {
   name: string;
   table_count: number;

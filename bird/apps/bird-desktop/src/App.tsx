@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { birdApi, subscribeBirdEvents } from "./lib/api";
+import { Toaster, toast } from "sonner";
+import { birdApi, formatBytes, subscribeBirdEvents } from "./lib/api";
 import type { HttpTrace, LogEntry, PhpVersion, RuntimeSnapshot, TelemetryPoint } from "./lib/types";
 import { TopTelemetryBar, type TabId } from "./components/TopTelemetryBar";
 import { OverviewPanel } from "./components/OverviewPanel";
@@ -16,18 +17,15 @@ export function App() {
   const [tab, setTab] = useState<TabId>("overview");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [iniDrawerPhp, setIniDrawerPhp] = useState<PhpVersion | null>(null);
-  const [toast, setToast] = useState<{ text: string; isError: boolean } | null>(null);
   const busy = busyKey !== null;
 
   const notify = useCallback((text: string, isError = false) => {
-    setToast({ text, isError });
+    if (isError) {
+      toast.error(text, { duration: 5000 });
+    } else {
+      toast.success(text, { duration: 3600 });
+    }
   }, []);
-
-  useEffect(() => {
-    if (!toast) return;
-    const t = setTimeout(() => setToast(null), 3800);
-    return () => clearTimeout(t);
-  }, [toast]);
 
   const applySnapshot = useCallback((snap: RuntimeSnapshot) => {
     setSnapshot(snap);
@@ -83,6 +81,33 @@ export function App() {
           },
           onLog: (entry) => {
             if (mounted) setLogs((prev) => [...prev.slice(-299), entry]);
+          },
+          onDownload: (dl) => {
+            if (!mounted) return;
+            const toastId = `dl:${dl.url}`;
+            if (dl.stage === "started") {
+              toast.loading(`Đang tải xuống ${dl.filename}...`, {
+                id: toastId,
+                description: dl.path || "Đang lưu vào thư mục Downloads",
+              });
+            } else if (dl.success) {
+              toast.success(`Đã xuất xong ${dl.filename}`, {
+                id: toastId,
+                description: `${dl.bytes ? `${formatBytes(dl.bytes)} · ` : ""}${dl.path || "Downloads"}`,
+                duration: 7000,
+                action: dl.path
+                  ? {
+                      label: "Mở thư mục",
+                      onClick: () => void birdApi.openInExplorer(dl.path),
+                    }
+                  : undefined,
+              });
+            } else {
+              toast.error(`Tải xuống ${dl.filename} thất bại`, {
+                id: toastId,
+                duration: 5000,
+              });
+            }
           },
         });
       } catch (e) {
@@ -272,17 +297,13 @@ export function App() {
         )}
       </main>
 
-      {toast && (
-        <div
-          className={`fixed bottom-4 right-4 z-50 rounded-lg border-l-4 px-3.5 py-2 text-xs font-semibold shadow-lg ${
-            toast.isError
-              ? "border-rose-600 bg-rose-50 text-rose-950 ring-1 ring-rose-200"
-              : "border-emerald-600 bg-white text-slate-900 ring-1 ring-slate-200"
-          }`}
-        >
-          {toast.text}
-        </div>
-      )}
+      <Toaster
+        position="bottom-right"
+        richColors
+        closeButton
+        expand
+        visibleToasts={4}
+      />
 
       <PhpIniDrawer
         version={iniDrawerPhp}

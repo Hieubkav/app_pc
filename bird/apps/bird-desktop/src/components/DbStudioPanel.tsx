@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import {
   AlertTriangle,
   ChevronLeft,
@@ -145,7 +146,19 @@ export function DbStudioPanel({
   const [pmaUrl, setPmaUrl] = useState<string>(() =>
     buildPhpMyAdminUrl(snapshot.phpmyadmin_url, initial.selectedDb, null, "db")
   );
+  const [pmaLiveNav, setPmaLiveNav] = useState<{
+    url: string;
+    db: string | null;
+    table: string | null;
+    route: string | null;
+  }>(() => ({
+    url: buildPhpMyAdminUrl(snapshot.phpmyadmin_url, initial.selectedDb, null, "db"),
+    db: initial.selectedDb,
+    table: null,
+    route: null,
+  }));
   const [pmaReloadKey, setPmaReloadKey] = useState(0);
+  const lastPmaBaseRef = useRef<string>(snapshot.phpmyadmin_url);
   const [startingProxyForPma, setStartingProxyForPma] = useState(false);
   const [installingPma, setInstallingPma] = useState(false);
 
@@ -185,11 +198,57 @@ export function DbStudioPanel({
     });
   }, [selectedDb, selectedTable, subTab, viewMode, sidebarOpen, pageSize]);
 
+  const navigatePhpMyAdmin = useCallback(
+    (db: string | null, table: string | null, target: "auto" | "home" | "db" | "table" = "auto") => {
+      const nextUrl = buildPhpMyAdminUrl(snapshot.phpmyadmin_url, db, table, target);
+      setPmaUrl(nextUrl);
+      setPmaLiveNav({
+        url: nextUrl,
+        db: target === "home" ? null : db,
+        table: target === "home" || target === "db" ? null : table,
+        route: null,
+      });
+      setPmaReloadKey((k) => k + 1);
+    },
+    [snapshot.phpmyadmin_url]
+  );
+
+  // Only re-base phpMyAdmin iframe URL when proxy host/port itself changes
   useEffect(() => {
-    if (viewMode === "phpmyadmin") {
-      setPmaUrl(buildPhpMyAdminUrl(snapshot.phpmyadmin_url, selectedDb, selectedTable, "auto"));
+    if (lastPmaBaseRef.current !== snapshot.phpmyadmin_url) {
+      lastPmaBaseRef.current = snapshot.phpmyadmin_url;
+      if (viewMode === "phpmyadmin") {
+        navigatePhpMyAdmin(pmaLiveNav.db, pmaLiveNav.table, pmaLiveNav.db ? "auto" : "home");
+      }
     }
-  }, [snapshot.phpmyadmin_url, viewMode, selectedDb, selectedTable]);
+  }, [snapshot.phpmyadmin_url, viewMode, pmaLiveNav.db, pmaLiveNav.table, navigatePhpMyAdmin]);
+
+  // Listen to real-time navigation messages from Bird's phpMyAdmin frame bridge
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as {
+        type?: string;
+        url?: string;
+        db?: string | null;
+        table?: string | null;
+        route?: string | null;
+      } | null;
+      if (!data || data.type !== "bird-pma-nav") return;
+      const nextDb = typeof data.db === "string" && data.db.length > 0 ? data.db : null;
+      const nextTable = typeof data.table === "string" && data.table.length > 0 ? data.table : null;
+      const nextUrl = typeof data.url === "string" && data.url.length > 0 ? data.url : pmaUrl;
+      const nextRoute = typeof data.route === "string" && data.route.length > 0 ? data.route : null;
+      setPmaLiveNav({ url: nextUrl, db: nextDb, table: nextTable, route: nextRoute });
+      if (nextDb) {
+        setSelectedDb((prev) => (prev === nextDb ? prev : nextDb));
+        if (nextTable) {
+          selectedTableByDbRef.current[nextDb] = nextTable;
+        }
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [pmaUrl]);
 
   const loadDatabases = useCallback(
     async (preferDb?: string | null) => {
@@ -198,9 +257,15 @@ export function DbStudioPanel({
       try {
         const list = await birdApi.dbListDatabases();
         setDatabases(list);
+        const validNames = new Set(list.map((d) => d.name));
+        for (const key of Object.keys(selectedTableByDbRef.current)) {
+          if (!validNames.has(key)) {
+            delete selectedTableByDbRef.current[key];
+          }
+        }
         setSelectedDb((prev) => {
           const target = preferDb !== undefined ? preferDb : prev;
-          if (target && list.some((d) => d.name === target)) return target;
+          if (target && validNames.has(target)) return target;
           return list.find((d) => !d.is_system)?.name ?? list[0]?.name ?? null;
         });
       } catch (e) {
@@ -353,15 +418,31 @@ export function DbStudioPanel({
   const handleExportSql = async () => {
     if (!selectedDb || transferring) return;
     setTransferring("export");
+    const toastId = toast.loading(`Đang xuất database '${selectedDb}'...`, {
+      description: "Chọn nơi lưu file .sql và chờ mysqldump hoàn tất",
+    });
     try {
       const res = await birdApi.dbExportDatabaseWithDialog(selectedDb);
-      if (!res) return;
+      if (!res) {
+        toast.dismiss(toastId);
+        return;
+      }
       setLastExportedPath(res.file_path);
-      onNotify(
-        `Export '${res.database}' thành công (${formatBytes(res.bytes)} · ${res.duration_ms} ms) → ${res.file_path}`
-      );
+      toast.success(`Export '${res.database}' thành công`, {
+        id: toastId,
+        description: `${formatBytes(res.bytes)} · ${res.duration_ms} ms · ${res.file_path}`,
+        duration: 7000,
+        action: {
+          label: "Mở thư mục",
+          onClick: () => void birdApi.openInExplorer(res.file_path),
+        },
+      });
     } catch (e) {
-      onNotify(String(e), true);
+      toast.error(`Export '${selectedDb}' thất bại`, {
+        id: toastId,
+        description: String(e),
+        duration: 6000,
+      });
     } finally {
       setTransferring(null);
     }
@@ -370,16 +451,28 @@ export function DbStudioPanel({
   const handleImportSql = async () => {
     if (!selectedDb || transferring) return;
     setTransferring("import");
+    const toastId = toast.loading(`Đang import SQL vào '${selectedDb}'...`, {
+      description: "Chọn file .sql để nạp vào MariaDB",
+    });
     try {
       const res = await birdApi.dbImportSqlWithDialog(selectedDb);
-      if (!res) return;
-      onNotify(
-        `Import thành công vào '${res.database}' (${formatBytes(res.bytes)} · ${res.duration_ms} ms)`
-      );
+      if (!res) {
+        toast.dismiss(toastId);
+        return;
+      }
+      toast.success(`Import vào '${res.database}' thành công`, {
+        id: toastId,
+        description: `${formatBytes(res.bytes)} · ${res.duration_ms} ms`,
+        duration: 5000,
+      });
       await loadDatabases(selectedDb);
       setRefreshNonce((n) => n + 1);
     } catch (e) {
-      onNotify(String(e), true);
+      toast.error(`Import vào '${selectedDb}' thất bại`, {
+        id: toastId,
+        description: String(e),
+        duration: 6000,
+      });
     } finally {
       setTransferring(null);
     }
@@ -387,7 +480,7 @@ export function DbStudioPanel({
 
   const handleOpenPhpMyAdminInBrowser = async (urlOverride?: string) => {
     if (!snapshot.phpmyadmin_available) {
-      onNotify("Không tìm thấy thư mục phpMyAdmin trong XAMPP.", true);
+      onNotify("Chưa có phpMyAdmin độc lập — bấm Cài phpMyAdmin trước.", true);
       return;
     }
     let baseUrl = snapshot.phpmyadmin_url;
@@ -401,7 +494,7 @@ export function DbStudioPanel({
     const targetUrl =
       urlOverride ??
       (viewMode === "phpmyadmin"
-        ? pmaUrl
+        ? pmaLiveNav.url || pmaUrl
         : buildPhpMyAdminUrl(
             baseUrl,
             selectedDb,
@@ -413,26 +506,38 @@ export function DbStudioPanel({
 
   const handleSwitchToPhpMyAdminView = async () => {
     setViewMode("phpmyadmin");
+    const initialTable = subTab === "browse" || subTab === "structure" ? selectedTable : null;
     const target = buildPhpMyAdminUrl(
       snapshot.phpmyadmin_url,
       selectedDb,
-      subTab === "browse" || subTab === "structure" ? selectedTable : null,
-      "auto"
+      initialTable,
+      selectedDb ? "auto" : "home"
     );
     setPmaUrl(target);
+    setPmaLiveNav({
+      url: target,
+      db: selectedDb,
+      table: initialTable,
+      route: null,
+    });
     if (!snapshot.proxy.running && snapshot.phpmyadmin_available) {
       setStartingProxyForPma(true);
       const nextSnap = await onStartProxy();
       setStartingProxyForPma(false);
       if (nextSnap?.proxy.running) {
-        setPmaUrl(
-          buildPhpMyAdminUrl(
-            nextSnap.phpmyadmin_url,
-            selectedDb,
-            subTab === "browse" || subTab === "structure" ? selectedTable : null,
-            "auto"
-          )
+        const liveTarget = buildPhpMyAdminUrl(
+          nextSnap.phpmyadmin_url,
+          selectedDb,
+          initialTable,
+          selectedDb ? "auto" : "home"
         );
+        setPmaUrl(liveTarget);
+        setPmaLiveNav({
+          url: liveTarget,
+          db: selectedDb,
+          table: initialTable,
+          route: null,
+        });
       }
     }
   };
@@ -784,45 +889,71 @@ export function DbStudioPanel({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => {
-                    setPmaUrl(buildPhpMyAdminUrl(snapshot.phpmyadmin_url, null, null, "home"));
-                    setPmaReloadKey((k) => k + 1);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-200"
+                  onClick={() => navigatePhpMyAdmin(null, null, "home")}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
+                    !pmaLiveNav.db
+                      ? "bg-slate-800 text-white shadow-2xs"
+                      : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                  }`}
+                  title="Về trang chủ máy chủ MariaDB"
                 >
                   <Home className="h-3.5 w-3.5" /> Trang chủ
                 </button>
-                {selectedDb && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPmaUrl(buildPhpMyAdminUrl(snapshot.phpmyadmin_url, selectedDb, null, "db"));
-                      setPmaReloadKey((k) => k + 1);
+                <div className="inline-flex items-center gap-1 rounded-lg bg-emerald-50/90 px-2 py-1 ring-1 ring-emerald-200/90">
+                  <Database className="h-3 w-3 shrink-0 text-emerald-700" />
+                  <select
+                    value={pmaLiveNav.db ?? ""}
+                    onChange={(e) => {
+                      const nextDb = e.target.value || null;
+                      if (nextDb) {
+                        setSelectedDb(nextDb);
+                        navigatePhpMyAdmin(nextDb, null, "db");
+                      } else {
+                        navigatePhpMyAdmin(null, null, "home");
+                      }
                     }}
-                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-emerald-800 ring-1 ring-emerald-200 transition hover:bg-emerald-100"
+                    className="max-w-[190px] cursor-pointer bg-transparent font-mono text-xs font-semibold text-emerald-900 outline-none"
+                    title="Chuyển nhanh database trong phpMyAdmin"
                   >
-                    <Database className="h-3 w-3" /> {selectedDb}
-                  </button>
-                )}
-                {selectedDb && selectedTable && (
+                    <option value="">Máy chủ (tất cả DB)</option>
+                    <optgroup label="Databases của bạn">
+                      {databases
+                        .filter((d) => !d.is_system)
+                        .map((db) => (
+                          <option key={db.name} value={db.name}>
+                            {db.name}
+                          </option>
+                        ))}
+                    </optgroup>
+                    <optgroup label="Hệ thống">
+                      {databases
+                        .filter((d) => d.is_system)
+                        .map((db) => (
+                          <option key={db.name} value={db.name}>
+                            {db.name}
+                          </option>
+                        ))}
+                    </optgroup>
+                  </select>
+                </div>
+                {pmaLiveNav.db && pmaLiveNav.table && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setPmaUrl(
-                        buildPhpMyAdminUrl(snapshot.phpmyadmin_url, selectedDb, selectedTable, "table")
-                      );
-                      setPmaReloadKey((k) => k + 1);
-                    }}
+                    onClick={() => navigatePhpMyAdmin(pmaLiveNav.db, pmaLiveNav.table, "table")}
                     className="inline-flex items-center gap-1 rounded-lg bg-sky-50 px-2.5 py-1.5 font-mono text-xs font-semibold text-sky-800 ring-1 ring-sky-200 transition hover:bg-sky-100"
+                    title={`Đang mở bảng ${pmaLiveNav.db}.${pmaLiveNav.table}`}
                   >
-                    <Table2 className="h-3 w-3" /> {selectedTable}
+                    <Table2 className="h-3 w-3" /> {pmaLiveNav.table}
                   </button>
                 )}
                 <button
                   type="button"
-                  onClick={() => setPmaReloadKey((k) => k + 1)}
+                  onClick={() => {
+                    setPmaUrl(pmaLiveNav.url || pmaUrl);
+                    setPmaReloadKey((k) => k + 1);
+                  }}
                   className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-200"
-                  title="Tải lại phpMyAdmin"
+                  title="Tải lại trang phpMyAdmin hiện tại"
                 >
                   <RefreshCw className="h-3.5 w-3.5" /> Tải lại
                 </button>

@@ -5,6 +5,7 @@ import type {
   ColumnMeta,
   DatabaseSchemaGraph,
   DatabaseSummary,
+  DownloadProgressEvent,
   HttpTrace,
   LogEntry,
   PhpIniProfile,
@@ -98,8 +99,9 @@ export async function subscribeBirdEvents(handlers: {
   onTrace: (trace: HttpTrace) => void;
   onTelemetry: (point: TelemetryPoint) => void;
   onLog: (log: LogEntry) => void;
+  onDownload?: (dl: DownloadProgressEvent) => void;
 }): Promise<UnlistenFn[]> {
-  const unlisteners = await Promise.all([
+  const listeners: Promise<UnlistenFn>[] = [
     listen<BirdEventEnvelope<RuntimeSnapshot>>("bird:snapshot", (e) => {
       handlers.onSnapshot(e.payload.payload);
     }),
@@ -112,8 +114,16 @@ export async function subscribeBirdEvents(handlers: {
     listen<BirdEventEnvelope<LogEntry>>("bird:log", (e) => {
       handlers.onLog(e.payload.payload);
     }),
-  ]);
-  return unlisteners;
+  ];
+  if (handlers.onDownload) {
+    const onDl = handlers.onDownload;
+    listeners.push(
+      listen<DownloadProgressEvent>("bird:download", (e) => {
+        onDl(e.payload);
+      })
+    );
+  }
+  return Promise.all(listeners);
 }
 
 export function formatBytes(bytes: number): string {

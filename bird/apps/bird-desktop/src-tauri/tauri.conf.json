@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Bird — Rust PHP & MariaDB Studio",
         "width": 1380,
         "height": 860,

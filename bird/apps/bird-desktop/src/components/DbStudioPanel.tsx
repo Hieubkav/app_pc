@@ -695,14 +695,14 @@ export function DbStudioPanel({
       {/* Main Full-Width Workspace */}
       <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-white">
         {/* Compact phpMyAdmin Action Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 bg-white px-4 py-2">
-          <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 bg-white px-3 py-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {/* View Mode Toggle: Bird Studio vs phpMyAdmin */}
             <div className="flex items-center gap-0.5 rounded-lg bg-slate-200/75 p-0.5 ring-1 ring-slate-300/60">
               <button
                 type="button"
                 onClick={() => setViewMode("studio")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold transition ${
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-bold transition ${
                   viewMode === "studio"
                     ? "bg-white text-slate-900 shadow-xs"
                     : "text-slate-600 hover:text-slate-900"
@@ -710,12 +710,12 @@ export function DbStudioPanel({
                 title="Chế độ Bird DB Studio tốc độ cao"
               >
                 <Database className="h-3.5 w-3.5 text-emerald-700" />
-                Bird Studio
+                Studio
               </button>
               <button
                 type="button"
                 onClick={() => void handleSwitchToPhpMyAdminView()}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold transition ${
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-bold transition ${
                   viewMode === "phpmyadmin"
                     ? "bg-[#f89c0e] text-white shadow-xs"
                     : "text-slate-600 hover:text-slate-900"
@@ -737,15 +737,15 @@ export function DbStudioPanel({
                     title="Mở lại danh sách DB & Tables"
                   >
                     <PanelLeftOpen className="h-3.5 w-3.5" />
-                    <span className="font-mono">{selectedDb}</span>
+                    <span className="max-w-[140px] truncate font-mono">{selectedDb}</span>
                   </button>
                 )}
 
-                <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+                <div className="flex items-center gap-0.5 rounded-lg bg-slate-100 p-0.5">
                   {(
                     [
-                      ["overview", "Tổng quan DB", LayoutList],
-                      ["browse", "Duyệt dữ liệu", Table2],
+                      ["overview", "Tổng quan", LayoutList],
+                      ["browse", "Duyệt", Table2],
                       ["structure", "Cấu trúc", Database],
                       ["sql", "SQL", Terminal],
                     ] as const
@@ -754,7 +754,7 @@ export function DbStudioPanel({
                       key={key}
                       type="button"
                       onClick={() => setSubTab(key)}
-                      className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-semibold transition ${
                         subTab === key
                           ? "bg-white text-sky-700 shadow-2xs"
                           : "text-slate-600 hover:text-slate-900"
@@ -769,15 +769,15 @@ export function DbStudioPanel({
                 <button
                   type="button"
                   onClick={() => setSubTab("schema")}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
                     subTab === "schema"
                       ? "bg-indigo-600 text-white shadow-sm shadow-indigo-600/20"
                       : "bg-indigo-50 text-indigo-800 hover:bg-indigo-100"
                   }`}
-                  title="Biến toàn bộ bảng & khóa ngoại trong DB thành biểu đồ tương tác dạng Convex"
+                  title="Biến toàn bộ bảng & khóa ngoại trong DB thành biểu đồ tương tác"
                 >
                   <Network className="h-3.5 w-3.5" />
-                  Sơ đồ Schema (Convex)
+                  Sơ đồ Schema
                 </button>
               </>
             ) : (
@@ -835,9 +835,9 @@ export function DbStudioPanel({
             )}
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-2">
             {viewMode === "studio" && selectedDb && (
-              <div className="hidden items-center gap-1 font-mono text-xs text-slate-500 xl:flex">
+              <div className="hidden items-center gap-1 font-mono text-xs text-slate-500 2xl:flex">
                 <button
                   type="button"
                   onClick={() => setSubTab("overview")}

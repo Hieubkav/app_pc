@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -170,6 +173,12 @@ export function DbStudioPanel({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(initial.pageSize);
   const [searchText, setSearchText] = useState("");
+  const [sortBy, setSortBy] = useState<string | null>(null);
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
+  const [overviewSort, setOverviewSort] = useState<{
+    key: "name" | "engine" | "row_estimate" | "size_bytes";
+    dir: "asc" | "desc";
+  }>({ key: "name", dir: "asc" });
   const [inspectRow, setInspectRow] = useState<{ columns: string[]; values: (string | null)[] } | null>(null);
 
   const [sqlText, setSqlText] = useState("SELECT VERSION() AS mariadb_version, NOW() AS server_time;");
@@ -311,6 +320,8 @@ export function DbStudioPanel({
     setInspectRow(null);
     setPage(1);
     setSearchText("");
+    setSortBy(null);
+    setSortDir("asc");
     setTableFilter("");
 
     (async () => {
@@ -339,7 +350,15 @@ export function DbStudioPanel({
     setLoading(true);
     try {
       const [pageRes, colsRes] = await Promise.all([
-        birdApi.dbBrowseTable(selectedDb, selectedTable, page, pageSize, searchText || undefined),
+        birdApi.dbBrowseTable(
+          selectedDb,
+          selectedTable,
+          page,
+          pageSize,
+          searchText || undefined,
+          sortBy,
+          sortBy ? sortDir : null
+        ),
         birdApi.dbDescribeTable(selectedDb, selectedTable),
       ]);
       setRowsPage(pageRes);
@@ -349,7 +368,28 @@ export function DbStudioPanel({
     } finally {
       setLoading(false);
     }
-  }, [mysqlUp, selectedDb, selectedTable, loadedTablesDb, page, pageSize, searchText, onNotify]);
+  }, [mysqlUp, selectedDb, selectedTable, loadedTablesDb, page, pageSize, searchText, sortBy, sortDir, onNotify]);
+
+  const handleToggleColumnSort = (col: string) => {
+    setPage(1);
+    if (sortBy !== col) {
+      setSortBy(col);
+      setSortDir("asc");
+    } else if (sortDir === "asc") {
+      setSortDir("desc");
+    } else {
+      setSortBy(null);
+      setSortDir("asc");
+    }
+  };
+
+  const handleToggleOverviewSort = (key: "name" | "engine" | "row_estimate" | "size_bytes") => {
+    setOverviewSort((prev) =>
+      prev.key === key
+        ? { key, dir: prev.dir === "asc" ? "desc" : "asc" }
+        : { key, dir: key === "row_estimate" || key === "size_bytes" ? "desc" : "asc" }
+    );
+  };
 
   useEffect(() => {
     if (
@@ -717,6 +757,10 @@ export function DbStudioPanel({
                   key={t.name}
                   type="button"
                   onClick={() => {
+                    if (t.name !== selectedTable) {
+                      setSortBy(null);
+                      setSortDir("asc");
+                    }
                     setSelectedTable(t.name);
                     setPage(1);
                     if (subTab === "overview") setSubTab("browse");
@@ -1127,16 +1171,51 @@ export function DbStudioPanel({
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                   <tr>
-                    <th className="px-5 py-2.5">Bảng</th>
-                    <th className="px-4 py-2.5">Engine</th>
-                    <th className="px-4 py-2.5 text-right">Số dòng (ước tính)</th>
-                    <th className="px-4 py-2.5 text-right">Dung lượng</th>
+                    {(
+                      [
+                        ["name", "Bảng", "px-5 text-left"],
+                        ["engine", "Engine", "px-4 text-left"],
+                        ["row_estimate", "Số dòng (ước tính)", "px-4 text-right"],
+                        ["size_bytes", "Dung lượng", "px-4 text-right"],
+                      ] as const
+                    ).map(([key, label, cls]) => {
+                      const active = overviewSort.key === key;
+                      return (
+                        <th
+                          key={key}
+                          onClick={() => handleToggleOverviewSort(key)}
+                          className={`cursor-pointer select-none py-2.5 transition hover:bg-slate-100 hover:text-slate-900 ${cls} ${
+                            active ? "text-sky-800" : ""
+                          }`}
+                        >
+                          <span className={`inline-flex items-center gap-1 ${cls.includes("text-right") ? "justify-end" : ""}`}>
+                            {label}
+                            {active ? (
+                              overviewSort.dir === "asc" ? (
+                                <ArrowUp className="h-3 w-3 text-sky-600" />
+                              ) : (
+                                <ArrowDown className="h-3 w-3 text-sky-600" />
+                              )
+                            ) : (
+                              <ArrowUpDown className="h-3 w-3 opacity-35" />
+                            )}
+                          </span>
+                        </th>
+                      );
+                    })}
                     <th className="px-4 py-2.5">Collation</th>
                     <th className="px-5 py-2.5 text-right">Thao tác</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 bg-white">
-                  {tables.map((t) => (
+                  {[...tables]
+                    .sort((a, b) => {
+                      const mul = overviewSort.dir === "asc" ? 1 : -1;
+                      if (overviewSort.key === "row_estimate") return (a.row_estimate - b.row_estimate) * mul;
+                      if (overviewSort.key === "size_bytes") return (a.size_bytes - b.size_bytes) * mul;
+                      return a[overviewSort.key].localeCompare(b[overviewSort.key]) * mul;
+                    })
+                    .map((t) => (
                     <tr key={t.name} className="transition hover:bg-sky-50/50">
                       <td className="px-5 py-2.5 font-mono font-semibold text-slate-900">
                         {t.name}
@@ -1160,6 +1239,10 @@ export function DbStudioPanel({
                           <button
                             type="button"
                             onClick={() => {
+                              if (t.name !== selectedTable) {
+                                setSortBy(null);
+                                setSortDir("asc");
+                              }
                               setSelectedTable(t.name);
                               setPage(1);
                               setSubTab("browse");
@@ -1218,6 +1301,26 @@ export function DbStudioPanel({
                 >
                   Tìm
                 </button>
+                {sortBy && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSortBy(null);
+                      setSortDir("asc");
+                      setPage(1);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg bg-sky-50 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-sky-800 ring-1 ring-sky-200 transition hover:bg-sky-100"
+                    title="Bấm để bỏ sắp xếp"
+                  >
+                    {sortDir === "asc" ? (
+                      <ArrowUp className="h-3 w-3" />
+                    ) : (
+                      <ArrowDown className="h-3 w-3" />
+                    )}
+                    {sortBy} {sortDir.toUpperCase()}
+                    <X className="ml-0.5 h-3 w-3 opacity-70" />
+                  </button>
+                )}
               </div>
 
               {rowsPage && (
@@ -1302,14 +1405,40 @@ export function DbStudioPanel({
                       <th className="w-10 border-b border-r border-slate-300 px-2 py-2.5 text-center text-slate-500">
                         #
                       </th>
-                      {rowsPage.columns.map((c) => (
-                        <th
-                          key={c}
-                          className="whitespace-nowrap border-b border-r border-slate-300 px-3 py-2.5"
-                        >
-                          {c}
-                        </th>
-                      ))}
+                      {rowsPage.columns.map((c) => {
+                        const isSorted = sortBy === c;
+                        return (
+                          <th
+                            key={c}
+                            onClick={() => handleToggleColumnSort(c)}
+                            className={`group/th cursor-pointer select-none whitespace-nowrap border-b border-r border-slate-300 px-3 py-2.5 transition ${
+                              isSorted
+                                ? "bg-sky-100/90 text-sky-950"
+                                : "hover:bg-slate-200/80 hover:text-slate-950"
+                            }`}
+                            title={
+                              isSorted
+                                ? sortDir === "asc"
+                                  ? `Đang sắp xếp ${c} tăng dần — bấm để giảm dần`
+                                  : `Đang sắp xếp ${c} giảm dần — bấm để bỏ sắp xếp`
+                                : `Sắp xếp theo cột '${c}'`
+                            }
+                          >
+                            <span className="inline-flex items-center gap-1.5">
+                              <span>{c}</span>
+                              {isSorted ? (
+                                sortDir === "asc" ? (
+                                  <ArrowUp className="h-3.5 w-3.5 shrink-0 text-sky-700" />
+                                ) : (
+                                  <ArrowDown className="h-3.5 w-3.5 shrink-0 text-sky-700" />
+                                )
+                              ) : (
+                                <ArrowUpDown className="h-3 w-3 shrink-0 text-slate-400 opacity-0 transition group-hover/th:opacity-100" />
+                              )}
+                            </span>
+                          </th>
+                        );
+                      })}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200/80 font-mono text-[11px]">

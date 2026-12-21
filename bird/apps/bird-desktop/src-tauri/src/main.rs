@@ -415,10 +415,20 @@ async fn db_browse_table(
     page: u64,
     page_size: u64,
     search: Option<String>,
+    sort_by: Option<String>,
+    sort_dir: Option<String>,
 ) -> Result<TableRowsPage, String> {
     state
         .engine
-        .db_browse_table(&database, &table, page, page_size, search.as_deref())
+        .db_browse_table(
+            &database,
+            &table,
+            page,
+            page_size,
+            search.as_deref(),
+            sort_by.as_deref(),
+            sort_dir.as_deref(),
+        )
         .await
         .map_err(map_err)
 }
@@ -658,10 +668,17 @@ fn main() {
 
             let handle = app.handle().clone();
             let stream_engine = Arc::clone(&engine);
+            let autostart_engine = Arc::clone(&engine);
 
             tauri::async_runtime::spawn(async move {
                 stream_engine.spawn_telemetry_loop();
                 let mut rx = stream_engine.subscribe();
+
+                // Auto-start Bird Stack (HTTP Proxy + MariaDB + PHP workers) immediately on launch
+                tauri::async_runtime::spawn(async move {
+                    let _ = autostart_engine.start_all().await;
+                });
+
                 loop {
                     match rx.recv().await {
                         Ok(event) => {

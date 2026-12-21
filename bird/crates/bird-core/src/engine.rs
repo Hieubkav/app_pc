@@ -758,9 +758,11 @@ impl BirdEngine {
         page: u64,
         page_size: u64,
         search: Option<&str>,
+        sort_by: Option<&str>,
+        sort_dir: Option<&str>,
     ) -> Result<TableRowsPage> {
         self.mysql
-            .browse_table(database, table, page, page_size, search)
+            .browse_table(database, table, page, page_size, search, sort_by, sort_dir)
             .await
     }
 

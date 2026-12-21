@@ -54,7 +54,9 @@ export const birdApi = {
     table: string,
     page: number,
     pageSize: number,
-    search?: string
+    search?: string,
+    sortBy?: string | null,
+    sortDir?: "asc" | "desc" | null
   ) =>
     invoke<TableRowsPage>("db_browse_table", {
       database,
@@ -62,6 +64,8 @@ export const birdApi = {
       page,
       pageSize,
       search: search ?? null,
+      sortBy: sortBy ?? null,
+      sortDir: sortDir ?? null,
     }),
   dbExecuteSql: (database: string | null, sql: string) =>
     invoke<SqlQueryResult>("db_execute_sql", { database, sql }),

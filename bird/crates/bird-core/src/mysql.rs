@@ -497,6 +497,8 @@ impl MysqlGuardian {
         page: u64,
         page_size: u64,
         search: Option<&str>,
+        sort_by: Option<&str>,
+        sort_dir: Option<&str>,
     ) -> Result<TableRowsPage> {
         let started = Instant::now();
         let safe_page = page.max(1);
@@ -525,6 +527,19 @@ impl MysqlGuardian {
             (String::new(), None)
         };
 
+        let order_clause = match sort_by.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(col) if col_names.iter().any(|c| c == col) => {
+                let col_ident = quote_ident(col)?;
+                let dir = if sort_dir.is_some_and(|d| d.eq_ignore_ascii_case("desc")) {
+                    "DESC"
+                } else {
+                    "ASC"
+                };
+                format!(" ORDER BY {col_ident} {dir}")
+            }
+            _ => String::new(),
+        };
+
         let count_sql = format!("SELECT COUNT(*) FROM {db_ident}.{tbl_ident}{where_clause}");
         let mut count_q = sqlx::query(&count_sql);
         if let Some(lv) = &like_val {
@@ -538,7 +553,7 @@ impl MysqlGuardian {
             .unwrap_or(0);
 
         let data_sql = format!(
-            "SELECT * FROM {db_ident}.{tbl_ident}{where_clause} LIMIT {safe_size} OFFSET {offset}"
+            "SELECT * FROM {db_ident}.{tbl_ident}{where_clause}{order_clause} LIMIT {safe_size} OFFSET {offset}"
         );
         let mut data_q = sqlx::query(&data_sql);
         if let Some(lv) = &like_val {

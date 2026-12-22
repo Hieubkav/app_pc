@@ -1,29 +1,29 @@
 [package]
-name = "treesize-rattle"
-version = "0.1.0"
-description = "Ultra-fast Rust disk analyzer with Google-clean visual charts"
-edition = "2021"
-
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
+name = "disk_pulse"
+version = "2.0.0"
+edition = "2024"
+description = "DiskPulse v2 — Bare-Metal Pure Rust Win32 Disk Analyzer & Squarified Treemap"
 
 [dependencies]
-tauri = { version = "2", features = [] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-rayon = "1.10"
-blake3 = "1.8"
-trash = "5"
-rfd = "0.15"
-parking_lot = "0.12"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
-    "Win32_System_SystemInformation",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+winresource = "0.1"
+
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = true
+panic = "abort"

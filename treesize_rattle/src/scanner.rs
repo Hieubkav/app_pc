@@ -1,375 +1,393 @@
-use crate::models::{ArenaNode, FileCategory, ScanIndex, ScanProgress};
-use parking_lot::Mutex;
-use rayon::prelude::*;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
-use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Storage::FileSystem::{
-    FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic, FindExSearchNameMatch,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
-    WIN32_FIND_DATAW,
-};
+//! Data-Oriented Structure-of-Arrays (SoA) Disk Scanner using Win32 FindFirstFileExW
+//! with FindExInfoBasic + FIND_FIRST_EX_LARGE_FETCH for maximum NTFS throughput.
 
-struct RawNode {
-    name: String,
-    is_dir: bool,
-    size: u64,
-    file_count: u64,
-    dir_count: u64,
-    modified_unix: i64,
-    category: FileCategory,
-    children: Vec<RawNode>,
+use std::ffi::c_void;
+use std::mem::{transmute, zeroed};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::time::Instant;
+
+use windows_sys::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, WIN32_FIND_DATAW,
+};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+static H_SHELL32: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static H_DWMAPI: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+#[inline]
+pub fn to_wide(s: &str) -> Vec<u16> {
+    let mut v = Vec::with_capacity(s.len() + 1);
+    v.extend(s.encode_utf16());
+    v.push(0);
+    v
+}
+
+#[inline]
+pub fn to_wide_buf(s: &str, out: &mut Vec<u16>) {
+    out.clear();
+    out.extend(s.encode_utf16());
+    out.push(0);
+}
+
+#[inline]
+unsafe fn cached_load(slot: &AtomicPtr<c_void>, dll: &str) -> *mut c_void {
+    let cur = slot.load(Ordering::Acquire);
+    if !cur.is_null() { return cur; }
+    let w = to_wide(dll);
+    let h = unsafe { LoadLibraryW(w.as_ptr()) };
+    if !h.is_null() { slot.store(h as *mut c_void, Ordering::Release); }
+    h as *mut c_void
+}
+
+pub unsafe fn apply_dark_chrome(hwnd: HWND, border_colorref: u32) {
+    type FnDwm = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+    let h = unsafe { cached_load(&H_DWMAPI, "dwmapi.dll") };
+    if h.is_null() { return; }
+    if let Some(p) = unsafe { GetProcAddress(h as _, b"DwmSetWindowAttribute\0".as_ptr()) } {
+        let f: FnDwm = unsafe { transmute(p) };
+        let dark: u32 = 1;
+        let round: u32 = 2;
+        let cap: u32 = 0x001F_140F;
+        unsafe {
+            let _ = f(hwnd, 20, (&dark as *const u32).cast(), 4);
+            let _ = f(hwnd, 33, (&round as *const u32).cast(), 4);
+            let _ = f(hwnd, 34, (&border_colorref as *const u32).cast(), 4);
+            let _ = f(hwnd, 35, (&cap as *const u32).cast(), 4);
+        }
+    }
+}
+
+pub fn move_to_recycle_bin(path: &str) -> bool {
+    #[repr(C)]
+    struct ShFileOpW {
+        hwnd: HWND,
+        w_func: u32,
+        p_from: *const u16,
+        p_to: *const u16,
+        f_flags: u16,
+        f_any_aborted: i32,
+        h_name_mappings: *mut c_void,
+        lpsz_progress_title: *const u16,
+    }
+    type FnOp = unsafe extern "system" fn(*mut ShFileOpW) -> i32;
+    let h = unsafe { cached_load(&H_SHELL32, "shell32.dll") };
+    if h.is_null() { return false; }
+    let Some(p) = (unsafe { GetProcAddress(h as _, b"SHFileOperationW\0".as_ptr()) }) else { return false };
+    let f: FnOp = unsafe { transmute(p) };
+    let mut from: Vec<u16> = path.encode_utf16().collect();
+    from.push(0);
+    from.push(0); // double-null terminated!
+    let mut op = ShFileOpW {
+        hwnd: null_mut(),
+        w_func: 3, // FO_DELETE
+        p_from: from.as_ptr(),
+        p_to: std::ptr::null(),
+        f_flags: 0x0040 | 0x0010 | 0x0400, // FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI
+        f_any_aborted: 0,
+        h_name_mappings: null_mut(),
+        lpsz_progress_title: std::ptr::null(),
+    };
+    unsafe { f(&mut op) == 0 && op.f_any_aborted == 0 }
+}
+
+pub fn open_in_explorer(path: &str, is_dir: bool) {
+    let arg = if is_dir { path.to_string() } else { format!("/select,{path}") };
+    let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+}
+
+// ---------- Category (3-bit packed into flags u8!) ----------
+// bit 0: is_dir | bits 1..3: category (0..6) | bit 4: deleted
+pub const CAT_CODE: u8 = 0;
+pub const CAT_VIDEO: u8 = 1;
+pub const CAT_IMAGE: u8 = 2;
+pub const CAT_DOC: u8 = 3;
+pub const CAT_ARCHIVE: u8 = 4;
+pub const CAT_APP: u8 = 5;
+pub const CAT_OTHER: u8 = 6;
+
+#[inline]
+pub fn cat_from_name(name: &str) -> u8 {
+    let ext = name.rsplit('.').next().unwrap_or("");
+    if ext.len() == name.len() {
+        return CAT_OTHER;
+    }
+    let e = ext.to_ascii_lowercase();
+    match e.as_str() {
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "php" | "c" | "cpp" | "h"
+        | "java" | "cs" | "html" | "css" | "json" | "toml" | "yaml" | "yml" | "sql"
+        | "md" | "lock" | "wasm" | "rlib" | "ps1" | "bat" => CAT_CODE,
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "mp3" | "wav" | "flac" | "m4a" | "ogg" => CAT_VIDEO,
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "ico" | "psd" => CAT_IMAGE,
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "csv" | "log" => CAT_DOC,
+        "zip" | "rar" | "7z" | "tar" | "gz" | "iso" | "vhdx" | "vhd" | "jar" | "pack" => CAT_ARCHIVE,
+        "exe" | "dll" | "msi" | "sys" | "pdb" | "lib" | "obj" | "bin" | "dat" | "pak"
+        | "asar" | "db" | "sqlite" => CAT_APP,
+        _ => CAT_OTHER,
+    }
+}
+
+#[derive(Clone)]
+pub struct DriveItem {
+    pub path: String,
+    pub letter: String,
+    pub total: u64,
+    pub used: u64,
+    pub free: u64,
+}
+
+pub fn list_drives() -> Vec<DriveItem> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for i in 0..26u32 {
+        if (mask & (1 << i)) == 0 { continue; }
+        let ch = (b'A' + i as u8) as char;
+        let path = format!("{ch}:\\");
+        let w = to_wide(&path);
+        let dt = unsafe { GetDriveTypeW(w.as_ptr()) };
+        if dt != 2 && dt != 3 && dt != 4 && dt != 6 { continue; }
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) } == 0 || total == 0 {
+            continue;
+        }
+        out.push(DriveItem {
+            path,
+            letter: format!("{ch}:"),
+            total,
+            used: total.saturating_sub(free),
+            free,
+        });
+    }
+    out
+}
+
+/// Data-Oriented SoA Arena — compact, cache-friendly, zero HashMap.
+pub struct DiskArena {
+    pub root_path: String,
+    pub parent: Vec<u32>,
+    pub size: Vec<u64>,
+    pub file_count: Vec<u32>,
+    pub flags: Vec<u8>,
+    pub names: Vec<String>,
+    pub first_child: Vec<u32>, // linked-list of siblings (ZERO Vec<Vec<usize>> heap overhead!)
+    pub next_sibling: Vec<u32>,
+    pub elapsed_ms: u64,
+    pub total_files: u64,
+    pub total_dirs: u64,
+}
+
+pub const NO_NODE: u32 = u32::MAX;
+
+impl DiskArena {
+    pub fn new(root: &str) -> Self {
+        let mut a = Self {
+            root_path: root.to_string(),
+            parent: Vec::with_capacity(4096),
+            size: Vec::with_capacity(4096),
+            file_count: Vec::with_capacity(4096),
+            flags: Vec::with_capacity(4096),
+            names: Vec::with_capacity(4096),
+            first_child: Vec::with_capacity(4096),
+            next_sibling: Vec::with_capacity(4096),
+            elapsed_ms: 0,
+            total_files: 0,
+            total_dirs: 0,
+        };
+        a.push_node(NO_NODE, root.to_string(), true, CAT_OTHER, 0);
+        a
+    }
+
+    #[inline]
+    pub fn push_node(&mut self, parent: u32, name: String, is_dir: bool, cat: u8, sz: u64) -> u32 {
+        let id = self.parent.len() as u32;
+        let f = u8::from(is_dir) | ((cat & 0b111) << 1);
+        self.parent.push(parent);
+        self.size.push(sz);
+        self.file_count.push(u32::from(!is_dir));
+        self.flags.push(f);
+        self.names.push(name);
+        self.first_child.push(NO_NODE);
+        self.next_sibling.push(NO_NODE);
+        if parent != NO_NODE {
+            let prev = self.first_child[parent as usize];
+            self.next_sibling[id as usize] = prev;
+            self.first_child[parent as usize] = id;
+        }
+        id
+    }
+
+    #[inline(always)]
+    pub fn is_dir(&self, id: u32) -> bool { (self.flags[id as usize] & 1) != 0 }
+    #[inline(always)]
+    pub fn cat(&self, id: u32) -> u8 { (self.flags[id as usize] >> 1) & 0b111 }
+    #[inline(always)]
+    pub fn is_deleted(&self, id: u32) -> bool { (self.flags[id as usize] & 16) != 0 }
+
+    pub fn children_sorted(&self, id: u32) -> Vec<u32> {
+        let mut list = Vec::new();
+        let mut cur = self.first_child[id as usize];
+        while cur != NO_NODE {
+            if !self.is_deleted(cur) {
+                list.push(cur);
+            }
+            cur = self.next_sibling[cur as usize];
+        }
+        list.sort_unstable_by(|&a, &b| self.size[b as usize].cmp(&self.size[a as usize]));
+        list
+    }
+
+    pub fn build_path(&self, id: u32) -> String {
+        if id == 0 {
+            return self.root_path.clone();
+        }
+        let mut segs = Vec::new();
+        let mut cur = id;
+        while cur != 0 && cur != NO_NODE {
+            segs.push(self.names[cur as usize].as_str());
+            cur = self.parent[cur as usize];
+        }
+        segs.reverse();
+        let mut full = self.root_path.clone();
+        for s in segs {
+            if !full.ends_with('\\') && !full.ends_with('/') {
+                full.push('\\');
+            }
+            full.push_str(s);
+        }
+        full
+    }
+
+    pub fn mark_deleted(&mut self, id: u32) {
+        if id == 0 || id as usize >= self.flags.len() || self.is_deleted(id) {
+            return;
+        }
+        let freed_sz = self.size[id as usize];
+        let freed_files = self.file_count[id as usize];
+        self.flags[id as usize] |= 16;
+        let mut cur = self.parent[id as usize];
+        while cur != NO_NODE {
+            self.size[cur as usize] = self.size[cur as usize].saturating_sub(freed_sz);
+            self.file_count[cur as usize] = self.file_count[cur as usize].saturating_sub(freed_files);
+            cur = self.parent[cur as usize];
+        }
+    }
+}
+
+pub fn format_bytes(b: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let f = b as f64;
+    if f >= GB {
+        format!("{:.2} GB", f / GB)
+    } else if f >= MB {
+        format!("{:.1} MB", f / MB)
+    } else if f >= KB {
+        format!("{:.0} KB", f / KB)
+    } else {
+        format!("{b} B")
+    }
 }
 
 pub struct ScanCounters {
     pub files: AtomicU64,
     pub dirs: AtomicU64,
     pub bytes: AtomicU64,
-    pub errors: AtomicU64,
-    pub current_path: Mutex<String>,
 }
 
 impl ScanCounters {
-    pub fn new(root: &str) -> Self {
-        Self {
-            files: AtomicU64::new(0),
-            dirs: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-            current_path: Mutex::new(root.to_string()),
-        }
+    pub fn new() -> Self {
+        Self { files: AtomicU64::new(0), dirs: AtomicU64::new(0), bytes: AtomicU64::new(0) }
     }
 }
 
-#[inline]
-fn filetime_to_unix(ft: FILETIME) -> i64 {
-    const WINDOWS_TICK: i64 = 10_000_000;
-    const SEC_TO_UNIX_EPOCH: i64 = 11_644_473_600;
-    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
-    (ticks as i64 / WINDOWS_TICK) - SEC_TO_UNIX_EPOCH
-}
+/// Fast iterative NTFS scan using FindFirstFileExW(FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH).
+/// Skips reparse points/symlinks to prevent infinite loops.
+pub fn scan_directory(root: &str, cancel: &AtomicBool, counters: &ScanCounters, max_nodes: usize) -> DiskArena {
+    let t0 = Instant::now();
+    let mut arena = DiskArena::new(root);
+    let mut stack: Vec<(u32, String)> = vec![(0, root.to_string())];
+    let mut pattern_buf = Vec::with_capacity(512);
 
-#[inline]
-fn make_search_pattern(dir_path: &str) -> Vec<u16> {
-    let mut s = String::with_capacity(dir_path.len() + 8);
-    let already_prefixed = dir_path.starts_with(r"\\?\") || dir_path.starts_with(r"\\.\");
-    if !already_prefixed && dir_path.len() >= 220 {
-        if let Some(unc) = dir_path.strip_prefix(r"\\") {
-            s.push_str(r"\\?\UNC\");
-            s.push_str(unc);
-        } else {
-            s.push_str(r"\\?\");
-            s.push_str(dir_path);
-        }
-    } else {
-        s.push_str(dir_path);
-    }
-    if !s.ends_with('\\') {
-        s.push('\\');
-    }
-    s.push('*');
-    OsStr::new(&s).encode_wide().chain(Some(0)).collect()
-}
-
-#[inline]
-fn extract_ext_lower(name: &str) -> Option<String> {
-    let dot = name.rfind('.')?;
-    if dot == 0 || dot + 1 >= name.len() {
-        return None;
-    }
-    Some(name[dot + 1..].to_ascii_lowercase())
-}
-
-#[inline]
-fn wide_name_to_string(buf: &[u16; 260]) -> String {
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    String::from_utf16_lossy(&buf[..len])
-}
-
-#[inline]
-fn is_dot_entry(buf: &[u16; 260]) -> bool {
-    (buf[0] == b'.' as u16 && buf[1] == 0)
-        || (buf[0] == b'.' as u16 && buf[1] == b'.' as u16 && buf[2] == 0)
-}
-
-fn scan_dir_recursive(
-    dir_path: &str,
-    dir_name: String,
-    dir_modified: i64,
-    depth: usize,
-    counters: &ScanCounters,
-    cancel: &AtomicBool,
-) -> RawNode {
-    if cancel.load(Ordering::Relaxed) {
-        return RawNode {
-            name: dir_name,
-            is_dir: true,
-            size: 0,
-            file_count: 0,
-            dir_count: 0,
-            modified_unix: dir_modified,
-            category: FileCategory::Other,
-            children: Vec::new(),
-        };
-    }
-
-    let count_now = counters.dirs.fetch_add(1, Ordering::Relaxed);
-    if (count_now & 0xFF) == 0 {
-        if let Some(mut guard) = counters.current_path.try_lock() {
-            guard.clear();
-            guard.push_str(dir_path);
-        }
-    }
-
-    let pattern = make_search_pattern(dir_path);
-    let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
-
-    // LOGIC: FindExInfoBasic skips 8.3 short-name lookups and LARGE_FETCH minimizes kernel roundtrips.
-    let handle = unsafe {
-        FindFirstFileExW(
-            pattern.as_ptr(),
-            FindExInfoBasic,
-            &mut find_data as *mut _ as *mut _,
-            FindExSearchNameMatch,
-            std::ptr::null(),
-            FIND_FIRST_EX_LARGE_FETCH,
-        )
-    };
-
-    if handle == INVALID_HANDLE_VALUE {
-        counters.errors.fetch_add(1, Ordering::Relaxed);
-        return RawNode {
-            name: dir_name,
-            is_dir: true,
-            size: 0,
-            file_count: 0,
-            dir_count: 0,
-            modified_unix: dir_modified,
-            category: FileCategory::Other,
-            children: Vec::new(),
-        };
-    }
-
-    let mut files: Vec<RawNode> = Vec::new();
-    let mut subdirs: Vec<(String, String, i64)> = Vec::new();
-    let mut local_files: u64 = 0;
-    let mut local_bytes: u64 = 0;
-
-    let base_has_slash = dir_path.ends_with('\\');
-
-    loop {
-        if cancel.load(Ordering::Relaxed) {
+    while let Some((dir_id, dir_path)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) || arena.parent.len() >= max_nodes {
             break;
         }
+        let mut pat = dir_path.clone();
+        if !pat.ends_with('\\') { pat.push('\\'); }
+        pat.push('*');
+        to_wide_buf(&pat, &mut pattern_buf);
 
-        if !is_dot_entry(&find_data.cFileName) {
-            let attrs = find_data.dwFileAttributes;
-            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let mut fdata: WIN32_FIND_DATAW = unsafe { zeroed() };
+        let h: HANDLE = unsafe {
+            FindFirstFileExW(
+                pattern_buf.as_ptr(),
+                FindExInfoBasic,
+                (&mut fdata as *mut WIN32_FIND_DATAW).cast(),
+                FindExSearchNameMatch,
+                null_mut(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            continue;
+        }
 
-            if is_dir {
-                // LOGIC: Skip junctions/symlinks to prevent double-counting & infinite cycles on Windows.
-                if !is_reparse {
-                    let name = wide_name_to_string(&find_data.cFileName);
-                    let mut child_path = String::with_capacity(dir_path.len() + name.len() + 1);
-                    child_path.push_str(dir_path);
-                    if !base_has_slash {
-                        child_path.push('\\');
+        let mut dir_bytes = 0u64;
+        let mut dir_files = 0u32;
+
+        loop {
+            let name_len = fdata.cFileName.iter().position(|&c| c == 0).unwrap_or(0);
+            let slice = &fdata.cFileName[..name_len];
+            let is_dot = name_len == 1 && slice[0] == b'.' as u16;
+            let is_dotdot = name_len == 2 && slice[0] == b'.' as u16 && slice[1] == b'.' as u16;
+            if !is_dot && !is_dotdot && name_len > 0 {
+                let attrs = fdata.dwFileAttributes;
+                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+                    let name = String::from_utf16_lossy(slice);
+                    if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                        let cid = arena.push_node(dir_id, name.clone(), true, CAT_OTHER, 0);
+                        let mut sub = dir_path.clone();
+                        if !sub.ends_with('\\') { sub.push('\\'); }
+                        sub.push_str(&name);
+                        stack.push((cid, sub));
+                        counters.dirs.fetch_add(1, Ordering::Relaxed);
+                        arena.total_dirs += 1;
+                    } else {
+                        let sz = ((fdata.nFileSizeHigh as u64) << 32) | (fdata.nFileSizeLow as u64);
+                        let cat = cat_from_name(&name);
+                        // Keep arena lean: store all files >= 64 KB or when arena < 60% full
+                        if sz >= 65_536 || arena.parent.len() < (max_nodes * 3) / 5 {
+                            arena.push_node(dir_id, name, false, cat, sz);
+                        }
+                        dir_bytes = dir_bytes.saturating_add(sz);
+                        dir_files = dir_files.saturating_add(1);
+                        counters.files.fetch_add(1, Ordering::Relaxed);
+                        counters.bytes.fetch_add(sz, Ordering::Relaxed);
+                        arena.total_files += 1;
                     }
-                    child_path.push_str(&name);
-                    let modified = filetime_to_unix(find_data.ftLastWriteTime);
-                    subdirs.push((child_path, name, modified));
                 }
-            } else {
-                let size = ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
-                let name = wide_name_to_string(&find_data.cFileName);
-                let category = extract_ext_lower(&name)
-                    .map(|e| FileCategory::from_ext(&e))
-                    .unwrap_or(FileCategory::Other);
-                let modified = filetime_to_unix(find_data.ftLastWriteTime);
-
-                local_files += 1;
-                local_bytes += size;
-
-                files.push(RawNode {
-                    name,
-                    is_dir: false,
-                    size,
-                    file_count: 1,
-                    dir_count: 0,
-                    modified_unix: modified,
-                    category,
-                    children: Vec::new(),
-                });
             }
-        }
-
-        let has_next = unsafe { FindNextFileW(handle, &mut find_data) };
-        if has_next == 0 {
-            break;
-        }
-    }
-
-    unsafe {
-        FindClose(handle);
-    }
-
-    if local_files > 0 {
-        counters.files.fetch_add(local_files, Ordering::Relaxed);
-        counters.bytes.fetch_add(local_bytes, Ordering::Relaxed);
-    }
-
-    // Parallelize subdirectories at shallow/medium depths to saturate NVMe/SSD queues without task overhead.
-    let mut dir_nodes: Vec<RawNode> = if subdirs.len() > 1 && depth < 10 {
-        subdirs
-            .into_par_iter()
-            .map(|(path, name, modified)| {
-                scan_dir_recursive(&path, name, modified, depth + 1, counters, cancel)
-            })
-            .collect()
-    } else {
-        subdirs
-            .into_iter()
-            .map(|(path, name, modified)| {
-                scan_dir_recursive(&path, name, modified, depth + 1, counters, cancel)
-            })
-            .collect()
-    };
-
-    let mut total_size = local_bytes;
-    let mut total_files = local_files;
-    let mut total_dirs = dir_nodes.len() as u64;
-
-    for d in &dir_nodes {
-        total_size += d.size;
-        total_files += d.file_count;
-        total_dirs += d.dir_count;
-    }
-
-    let mut children = Vec::with_capacity(dir_nodes.len() + files.len());
-    children.append(&mut dir_nodes);
-    children.append(&mut files);
-    children.sort_unstable_by(|a, b| b.size.cmp(&a.size));
-
-    RawNode {
-        name: dir_name,
-        is_dir: true,
-        size: total_size,
-        file_count: total_files,
-        dir_count: total_dirs,
-        modified_unix: dir_modified,
-        category: FileCategory::Other,
-        children,
-    }
-}
-
-fn flatten_raw(raw: RawNode, parent: Option<usize>, arena: &mut Vec<ArenaNode>) -> usize {
-    let id = arena.len();
-    arena.push(ArenaNode {
-        id,
-        parent,
-        name: raw.name,
-        is_dir: raw.is_dir,
-        size: raw.size,
-        file_count: raw.file_count,
-        dir_count: raw.dir_count,
-        modified_unix: raw.modified_unix,
-        category: raw.category,
-        children: Vec::with_capacity(raw.children.len()),
-        deleted: false,
-    });
-
-    let mut child_ids = Vec::with_capacity(raw.children.len());
-    for child in raw.children {
-        let cid = flatten_raw(child, Some(id), arena);
-        child_ids.push(cid);
-    }
-    arena[id].children = child_ids;
-    id
-}
-
-pub fn normalize_root_path(path: &str) -> String {
-    let trimmed = path.trim().replace('/', "\\");
-    if trimmed.len() == 2 && trimmed.ends_with(':') {
-        format!("{trimmed}\\")
-    } else if trimmed.len() > 3 && trimmed.ends_with('\\') {
-        trimmed.trim_end_matches('\\').to_string()
-    } else {
-        trimmed
-    }
-}
-
-pub fn scan_directory<F>(
-    raw_path: &str,
-    cancel: Arc<AtomicBool>,
-    on_progress: F,
-) -> Result<ScanIndex, String>
-where
-    F: Fn(ScanProgress) + Send + Sync + 'static,
-{
-    let root_path = normalize_root_path(raw_path);
-    if !Path::new(&root_path).exists() {
-        return Err(format!("Đường dẫn không tồn tại: {root_path}"));
-    }
-
-    let root_name = Path::new(&root_path)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| root_path.clone());
-
-    let counters = Arc::new(ScanCounters::new(&root_path));
-    let done = Arc::new(AtomicBool::new(false));
-    let start = Instant::now();
-
-    // Background reporter thread so UI gets smooth ~80ms live telemetry with zero lock contention on scanner.
-    let reporter_counters = Arc::clone(&counters);
-    let reporter_done = Arc::clone(&done);
-    let reporter_handle = std::thread::spawn(move || {
-        while !reporter_done.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            if reporter_done.load(Ordering::Relaxed) {
+            if unsafe { FindNextFileW(h, &mut fdata) } == 0 {
                 break;
             }
-            let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
-            let files = reporter_counters.files.load(Ordering::Relaxed);
-            let dirs = reporter_counters.dirs.load(Ordering::Relaxed);
-            let bytes = reporter_counters.bytes.load(Ordering::Relaxed);
-            let current_path = reporter_counters.current_path.lock().clone();
-            let files_per_sec = (files.saturating_mul(1000)) / elapsed_ms;
-            on_progress(ScanProgress {
-                files_scanned: files,
-                dirs_scanned: dirs,
-                bytes_scanned: bytes,
-                elapsed_ms,
-                files_per_sec,
-                current_path,
-            });
         }
-    });
+        unsafe { FindClose(h) };
 
-    let root_raw = scan_dir_recursive(&root_path, root_name, 0, 0, &counters, &cancel);
+        // Propagate direct files size/count upward immediately (O(depth))
+        if dir_bytes > 0 || dir_files > 0 {
+            let mut cur = dir_id;
+            while cur != NO_NODE {
+                arena.size[cur as usize] = arena.size[cur as usize].saturating_add(dir_bytes);
+                arena.file_count[cur as usize] = arena.file_count[cur as usize].saturating_add(dir_files);
+                cur = arena.parent[cur as usize];
+            }
+        }
+    }
 
-    done.store(true, Ordering::Relaxed);
-    let _ = reporter_handle.join();
-
-    let total_nodes = (root_raw.file_count + root_raw.dir_count + 1) as usize;
-    let mut arena = Vec::with_capacity(total_nodes.min(2_000_000));
-    flatten_raw(root_raw, None, &mut arena);
-
-    let elapsed_ms = start.elapsed().as_millis().max(1) as u64;
-    let skipped_errors = counters.errors.load(Ordering::Relaxed);
-    let cancelled = cancel.load(Ordering::Relaxed);
-
-    Ok(ScanIndex {
-        root_path,
-        nodes: arena,
-        elapsed_ms,
-        skipped_errors,
-        cancelled,
-    })
+    arena.elapsed_ms = t0.elapsed().as_millis() as u64;
+    arena
 }

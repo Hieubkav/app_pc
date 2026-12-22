@@ -21,6 +21,9 @@
 # Bundled runtimes
 bird/runtime/
 
+# Local system backups
+startup_backup/
+
 # Environment & secrets
 .env
 .env.*

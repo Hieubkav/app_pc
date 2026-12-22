@@ -1,24 +1,23 @@
-use std::collections::BTreeMap;
-use std::ffi::OsStr;
-use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
-use std::ptr::{null, null_mut};
+//! Dual-GPU Router (Intel UHD 620 / NVIDIA MX130).
+//! Uses dynamic advapi32.dll Registry, dynamic nvml.dll, and dynamic comdlg32.dll.
+//! ZERO static advapi32 or HashSet/bcrypt dependencies.
 
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FreeLibrary};
+use std::mem::{size_of, zeroed};
+use std::path::Path;
+use std::ptr::null_mut;
+
+use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegCreateKeyExW,
-    RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegSetValueExW,
-};
+
+use crate::dyn_win::{self, HKEY_CURRENT_USER, to_wide};
 
 const GPU_PREF_SUBKEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuPref {
     Auto,
-    IntelPowerSaving, // GpuPreference=1; -> Intel UHD 620 (iGPU, tiết kiệm điện, QuickSync)
-    NvidiaHighPerf,   // GpuPreference=2; -> NVIDIA MX130 (2GB VRAM riêng, tách khỏi RAM & CPU)
+    IntelPowerSaving,
+    NvidiaHighPerf,
 }
 
 impl GpuPref {
@@ -42,14 +41,12 @@ impl GpuPref {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct GpuAppEntry {
     pub display_name: String,
     pub exe_path: String,
     pub pref: GpuPref,
     pub recommended: GpuPref,
     pub category: &'static str,
-    pub exists: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -62,11 +59,6 @@ pub struct NvidiaStats {
     pub temp_c: u32,
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-}
-
-/// Reads NVIDIA GPU stats directly from driver's nvml.dll (0ms, zero subprocess).
 pub fn query_nvidia_nvml() -> NvidiaStats {
     #[repr(C)]
     struct NvmlMemory {
@@ -94,13 +86,23 @@ pub fn query_nvidia_nvml() -> NvidiaStats {
         if lib.is_null() {
             return stats;
         }
-        let init: Option<InitFn> = GetProcAddress(lib, b"nvmlInit_v2\0".as_ptr()).map(|f| std::mem::transmute(f));
-        let shutdown: Option<ShutdownFn> = GetProcAddress(lib, b"nvmlShutdown\0".as_ptr()).map(|f| std::mem::transmute(f));
-        let get_handle: Option<GetHandleFn> = GetProcAddress(lib, b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr()).map(|f| std::mem::transmute(f));
-        let get_name: Option<GetNameFn> = GetProcAddress(lib, b"nvmlDeviceGetName\0".as_ptr()).map(|f| std::mem::transmute(f));
-        let get_mem: Option<GetMemFn> = GetProcAddress(lib, b"nvmlDeviceGetMemoryInfo\0".as_ptr()).map(|f| std::mem::transmute(f));
-        let get_util: Option<GetUtilFn> = GetProcAddress(lib, b"nvmlDeviceGetUtilizationRates\0".as_ptr()).map(|f| std::mem::transmute(f));
-        let get_temp: Option<GetTempFn> = GetProcAddress(lib, b"nvmlDeviceGetTemperature\0".as_ptr()).map(|f| std::mem::transmute(f));
+        let init: Option<InitFn> =
+            GetProcAddress(lib, b"nvmlInit_v2\0".as_ptr()).map(|f| std::mem::transmute(f));
+        let shutdown: Option<ShutdownFn> =
+            GetProcAddress(lib, b"nvmlShutdown\0".as_ptr()).map(|f| std::mem::transmute(f));
+        let get_handle: Option<GetHandleFn> =
+            GetProcAddress(lib, b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr())
+                .map(|f| std::mem::transmute(f));
+        let get_name: Option<GetNameFn> =
+            GetProcAddress(lib, b"nvmlDeviceGetName\0".as_ptr()).map(|f| std::mem::transmute(f));
+        let get_mem: Option<GetMemFn> = GetProcAddress(lib, b"nvmlDeviceGetMemoryInfo\0".as_ptr())
+            .map(|f| std::mem::transmute(f));
+        let get_util: Option<GetUtilFn> =
+            GetProcAddress(lib, b"nvmlDeviceGetUtilizationRates\0".as_ptr())
+                .map(|f| std::mem::transmute(f));
+        let get_temp: Option<GetTempFn> =
+            GetProcAddress(lib, b"nvmlDeviceGetTemperature\0".as_ptr())
+                .map(|f| std::mem::transmute(f));
 
         if let (Some(init), Some(get_handle)) = (init, get_handle)
             && init() == 0
@@ -144,103 +146,23 @@ pub fn query_nvidia_nvml() -> NvidiaStats {
     stats
 }
 
-pub fn read_all_registry_gpu_prefs() -> BTreeMap<String, GpuPref> {
-    let mut map = BTreeMap::new();
-    unsafe {
-        let mut hkey: HKEY = null_mut();
-        let subkey = to_wide(GPU_PREF_SUBKEY);
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
-            return map;
-        }
-        let mut idx: u32 = 0;
-        loop {
-            let mut name_buf = [0u16; 1024];
-            let mut name_len = name_buf.len() as u32;
-            let mut data_buf = [0u8; 512];
-            let mut data_len = data_buf.len() as u32;
-            let mut reg_type: u32 = 0;
-
-            let rc = RegEnumValueW(
-                hkey,
-                idx,
-                name_buf.as_mut_ptr(),
-                &mut name_len,
-                null_mut(),
-                &mut reg_type,
-                data_buf.as_mut_ptr(),
-                &mut data_len,
-            );
-            if rc == ERROR_NO_MORE_ITEMS {
-                break;
-            }
-            idx += 1;
-            if rc != ERROR_SUCCESS || name_len == 0 {
-                continue;
-            }
-            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
-            if name.eq_ignore_ascii_case("DirectXUserGlobalSettings") {
-                continue;
-            }
-            let u16_slice = std::slice::from_raw_parts(
-                data_buf.as_ptr().cast::<u16>(),
-                (data_len as usize) / 2,
-            );
-            let val_len = u16_slice.iter().position(|&c| c == 0).unwrap_or(u16_slice.len());
-            let val = String::from_utf16_lossy(&u16_slice[..val_len]);
-            map.insert(name, GpuPref::from_reg_val(&val));
-        }
-        RegCloseKey(hkey);
-    }
-    map
+pub fn read_all_registry_gpu_prefs() -> Vec<(String, GpuPref)> {
+    unsafe { dyn_win::reg_enum_sz_values(HKEY_CURRENT_USER, GPU_PREF_SUBKEY) }
+        .into_iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("DirectXUserGlobalSettings"))
+        .map(|(k, v)| (k, GpuPref::from_reg_val(&v)))
+        .collect()
 }
 
 pub fn set_gpu_preference(exe_path: &str, pref: GpuPref) -> bool {
-    unsafe {
-        let mut hkey: HKEY = null_mut();
-        let subkey = to_wide(GPU_PREF_SUBKEY);
-        if RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            null(),
-            0,
-            KEY_WRITE,
-            null(),
-            &mut hkey,
-            null_mut(),
-        ) != ERROR_SUCCESS
-        {
-            return false;
-        }
-        let name = to_wide(exe_path);
-        let ok = match pref.to_reg_val() {
-            Some(val_str) => {
-                let wide_val = to_wide(val_str);
-                let byte_len = (wide_val.len() * 2) as u32;
-                RegSetValueExW(
-                    hkey,
-                    name.as_ptr(),
-                    0,
-                    REG_SZ,
-                    wide_val.as_ptr().cast::<u8>(),
-                    byte_len,
-                ) == ERROR_SUCCESS
-            }
-            None => {
-                let rc = RegDeleteValueW(hkey, name.as_ptr());
-                rc == ERROR_SUCCESS || rc == 2 // ERROR_FILE_NOT_FOUND = already Auto
-            }
-        };
-        RegCloseKey(hkey);
-        ok
-    }
+    unsafe { dyn_win::reg_set_or_delete_sz(HKEY_CURRENT_USER, GPU_PREF_SUBKEY, exe_path, pref.to_reg_val()) }
 }
 
 pub fn cleanup_dead_gpu_entries() -> usize {
     let existing = read_all_registry_gpu_prefs();
     let mut removed = 0usize;
-    for path in existing.keys() {
-        if !Path::new(path).exists() && set_gpu_preference(path, GpuPref::Auto) {
+    for (path, _) in existing {
+        if !Path::new(&path).exists() && set_gpu_preference(&path, GpuPref::Auto) {
             removed += 1;
         }
     }
@@ -249,7 +171,7 @@ pub fn cleanup_dead_gpu_entries() -> usize {
 
 pub fn discover_gpu_apps() -> Vec<GpuAppEntry> {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let reg_map = read_all_registry_gpu_prefs();
+    let reg_list = read_all_registry_gpu_prefs();
 
     let known: Vec<(&str, String, GpuPref, &'static str)> = vec![
         (
@@ -268,7 +190,7 @@ pub fn discover_gpu_apps() -> Vec<GpuAppEntry> {
         ),
         (
             "PowerToys",
-            r"C:\Program Files\PowerToys\PowerToys.exe".into(),
+            format!(r"{local}\PowerToys\PowerToys.exe"),
             GpuPref::IntelPowerSaving,
             "Tiện ích nền",
         ),
@@ -279,10 +201,16 @@ pub fn discover_gpu_apps() -> Vec<GpuAppEntry> {
             "IDE / UI nặng",
         ),
         (
-            "my-vscode",
-            format!(r"{local}\my-vscode\my-vscode.exe"),
+            "VS Code",
+            format!(r"{local}\Programs\Microsoft VS Code\Code.exe"),
             GpuPref::NvidiaHighPerf,
             "IDE / Electron",
+        ),
+        (
+            "Brave Browser",
+            format!(r"{local}\BraveSoftware\Brave-Browser\Application\brave.exe"),
+            GpuPref::IntelPowerSaving,
+            "Trình duyệt (QuickSync)",
         ),
         (
             "Microsoft Edge",
@@ -308,50 +236,33 @@ pub fn discover_gpu_apps() -> Vec<GpuAppEntry> {
             GpuPref::NvidiaHighPerf,
             "Game / OpenGL",
         ),
-        (
-            "Command Manager",
-            r"E:\mini-app\Command\dist-app\win-unpacked\Command Manager.exe".into(),
-            GpuPref::IntelPowerSaving,
-            "Mini-App",
-        ),
-        (
-            "DuckDB Prompt Manager",
-            r"E:\mini-app\Prompt\dist-app\win-unpacked\DuckDB Prompt Manager.exe".into(),
-            GpuPref::IntelPowerSaving,
-            "Mini-App",
-        ),
     ];
 
-    let mut result = Vec::new();
-    let mut seen_lower = std::collections::HashSet::new();
+    let mut result = Vec::with_capacity(16);
 
     for (label, path, rec, cat) in known {
         if !Path::new(&path).exists() {
             continue;
         }
-        let pref = reg_map
+        let pref = reg_list
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(&path))
-            .map(|(_, &v)| v)
+            .map(|(_, v)| *v)
             .unwrap_or(GpuPref::Auto);
-        seen_lower.insert(path.to_lowercase());
         result.push(GpuAppEntry {
             display_name: label.to_string(),
             exe_path: path,
             pref,
             recommended: rec,
             category: cat,
-            exists: true,
         });
     }
 
-    // Also include any custom .exe entries already configured in Registry (e.g. future Rust apps!)
-    for (path, pref) in reg_map {
-        if seen_lower.contains(&path.to_lowercase()) {
+    for (path, pref) in reg_list {
+        if result.iter().any(|e| e.exe_path.eq_ignore_ascii_case(&path)) {
             continue;
         }
-        let exists = Path::new(&path).exists();
-        if !exists {
+        if !Path::new(&path).exists() {
             continue;
         }
         let fname = Path::new(&path)
@@ -365,14 +276,12 @@ pub fn discover_gpu_apps() -> Vec<GpuAppEntry> {
             pref,
             recommended: GpuPref::NvidiaHighPerf,
             category: "Tùy chỉnh",
-            exists,
         });
     }
 
     result
 }
 
-/// Native Win32 Open File Dialog (comdlg32.dll) to pick any .exe for GPU routing.
 pub fn pick_exe_file_dialog() -> Option<String> {
     #[repr(C)]
     struct OpenFileNameW {
@@ -425,7 +334,6 @@ pub fn pick_exe_file_dialog() -> Option<String> {
             ofn.n_max_file = file_buf.len() as u32;
             ofn.lpstr_initial_dir = init_dir.as_ptr();
             ofn.lpstr_title = title.as_ptr();
-            // OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR
             ofn.flags = 0x0000_0800 | 0x0000_1000 | 0x0000_0008;
 
             if func(&mut ofn) != 0 {

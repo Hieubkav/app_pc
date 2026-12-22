@@ -1,47 +1,44 @@
-use std::collections::HashMap;
+//! Smart Auto-Freeze & Instant Foreground Auto-Resume.
+//! Flat Vec storage (zero HashMap -> zero bcrypt.dll static import, cache-local scans).
+
 use std::time::{Duration, Instant};
 
-use chrono::Local;
-
-use crate::config::{AppConfig, append_log};
+use crate::config::{AppConfig, BIT_AUTO_FREEZE, append_log_async};
+use crate::dyn_win::local_timestamp;
 use crate::win_sys::{self, ProcessGroup};
 
-/// Threshold below which an app is considered truly I/O-idle (~12.8 KB/s = 128 KB / 10s).
-/// Any active download, video stream buffer, upload, or render easily exceeds this!
 const IDLE_IO_MAX_BPS: u64 = 13_107;
-/// CPU % threshold below which an app is considered CPU-idle.
 const IDLE_CPU_MAX_PCT: f32 = 2.0;
 
-#[derive(Debug, Default)]
+struct FrozenEntry {
+    key: String,
+    display: String,
+    pids: Vec<u32>,
+}
+
+#[derive(Default)]
 pub struct FreezeManager {
-    /// lowercase exe name -> (display name, frozen PIDs)
-    frozen: HashMap<String, (String, Vec<u32>)>,
-    /// lowercase exe name -> instant when app first became completely idle (not foreground, low CPU, low I/O)
-    idle_since: HashMap<String, Instant>,
-    /// last foreground PID that had its EcoQoS automatically lifted
+    frozen: Vec<FrozenEntry>,
+    idle_since: Vec<(String, Instant)>,
     last_boosted_fg_pid: u32,
 }
 
 impl FreezeManager {
+    #[inline]
     pub fn is_frozen(&self, name: &str) -> bool {
-        self.frozen.contains_key(&name.to_lowercase())
+        self.frozen.iter().any(|e| e.key.eq_ignore_ascii_case(name))
     }
 
+    #[inline]
     pub fn frozen_count(&self) -> usize {
         self.frozen.len()
-    }
-
-    #[allow(dead_code)]
-    pub fn frozen_names(&self) -> Vec<String> {
-        self.frozen.values().map(|(n, _)| n.clone()).collect()
     }
 
     pub fn freeze_group(&mut self, group: &ProcessGroup, reason: &str) -> Result<usize, String> {
         if win_sys::is_freeze_forbidden(&group.name) {
             return Err(format!("{} nằm trong danh sách bảo vệ hệ thống.", group.name));
         }
-        let key = group.name.to_lowercase();
-        if self.frozen.contains_key(&key) {
+        if self.is_frozen(&group.name) {
             return Ok(0);
         }
         let fg = win_sys::foreground_pid();
@@ -51,11 +48,16 @@ impl FreezeManager {
 
         let count = win_sys::suspend_pids(&group.pids);
         if count > 0 {
-            self.frozen.insert(key.clone(), (group.name.clone(), group.pids.clone()));
-            self.idle_since.remove(&key);
-            let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+            self.frozen.push(FrozenEntry {
+                key: group.name_lower.clone(),
+                display: group.name.clone(),
+                pids: group.pids.clone(),
+            });
+            self.idle_since
+                .retain(|(k, _)| !k.eq_ignore_ascii_case(&group.name));
+            let ts = local_timestamp();
             let mb = group.ram_bytes as f64 / 1_048_576.0;
-            append_log(&format!(
+            append_log_async(format!(
                 "[{ts}] {reason} | Dong bang {} ({count} proc, truoc ~{mb:.0} MB)",
                 group.name
             ));
@@ -64,56 +66,56 @@ impl FreezeManager {
     }
 
     pub fn resume_by_name(&mut self, name: &str, reason: &str) -> usize {
-        let key = name.to_lowercase();
-        if let Some((display, pids)) = self.frozen.remove(&key) {
-            let count = win_sys::resume_pids(&pids);
-            let _ = win_sys::set_eco_qos_for_pids(&pids, false);
-            self.idle_since.remove(&key);
-            let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-            append_log(&format!("[{ts}] {reason} | Ra dong {display} ({count} proc)"));
-            count
-        } else {
-            0
-        }
+        let Some(pos) = self
+            .frozen
+            .iter()
+            .position(|e| e.key.eq_ignore_ascii_case(name))
+        else {
+            return 0;
+        };
+        let entry = self.frozen.swap_remove(pos);
+        let count = win_sys::resume_pids(&entry.pids);
+        let _ = win_sys::set_eco_qos_for_pids(&entry.pids, false);
+        self.idle_since
+            .retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        let ts = local_timestamp();
+        append_log_async(format!(
+            "[{ts}] {reason} | Ra dong {} ({count} proc)",
+            entry.display
+        ));
+        count
     }
 
     pub fn resume_all(&mut self, reason: &str) -> usize {
-        let keys: Vec<String> = self.frozen.keys().cloned().collect();
         let mut total = 0usize;
-        for k in keys {
-            total += self.resume_by_name(&k, reason);
+        while let Some(entry) = self.frozen.pop() {
+            let count = win_sys::resume_pids(&entry.pids);
+            let _ = win_sys::set_eco_qos_for_pids(&entry.pids, false);
+            let ts = local_timestamp();
+            append_log_async(format!(
+                "[{ts}] {reason} | Ra dong {} ({count} proc)",
+                entry.display
+            ));
+            total += count;
         }
+        self.idle_since.clear();
         total
     }
 
-    /// Ultra-fast check (called every ~120ms when any app is frozen) so clicking a frozen app
-    /// on the Taskbar or Alt-Tabbing to it wakes it up in <150ms (0 "Not Responding"!).
     pub fn check_foreground_resume(&mut self, auto_fg_boost: bool) -> Option<String> {
         let fg = win_sys::foreground_pid();
         if fg <= 4 {
             return None;
         }
 
-        // 1. Instant auto-resume if user clicked a frozen app!
-        let mut matched_key: Option<String> = None;
-        for (k, (_, pids)) in &self.frozen {
-            if pids.contains(&fg) {
-                matched_key = Some(k.clone());
-                break;
-            }
-        }
-        if let Some(key) = matched_key {
-            let display = self
-                .frozen
-                .get(&key)
-                .map(|(n, _)| n.clone())
-                .unwrap_or_else(|| key.clone());
+        if let Some(pos) = self.frozen.iter().position(|e| e.pids.contains(&fg)) {
+            let display = self.frozen[pos].display.clone();
+            let key = self.frozen[pos].key.clone();
             self.resume_by_name(&key, "Auto-Resume");
             self.last_boosted_fg_pid = fg;
             return Some(format!("Đã tự rã đông {display} tức thì!"));
         }
 
-        // 2. Foreground Boost: ensure the window the user is actively working in is NEVER stuck in EcoQoS/Low IO
         if auto_fg_boost && fg != self.last_boosted_fg_pid {
             self.last_boosted_fg_pid = fg;
             let _ = win_sys::set_eco_qos_for_pids(&[fg], false);
@@ -122,29 +124,20 @@ impl FreezeManager {
         None
     }
 
-    /// Evaluates the 4 smart activity sensors across all eligible auto-freeze targets.
-    /// Returns names of any newly auto-frozen apps.
     pub fn tick_auto_freeze(&mut self, groups: &[ProcessGroup], cfg: &AppConfig) -> Vec<String> {
-        if !cfg.auto_freeze_enabled {
+        if !cfg.flag(BIT_AUTO_FREEZE) {
             self.idle_since.clear();
             return Vec::new();
         }
 
         let fg = win_sys::foreground_pid();
-        let idle_required = Duration::from_secs(cfg.auto_freeze_idle_min.max(1) * 60);
+        let idle_required = Duration::from_secs((cfg.auto_freeze_idle_min.max(1) as u64) * 60);
         let now = Instant::now();
         let mut newly_frozen = Vec::new();
-
-        // Keep track of live eligible keys to clean up exited apps
-        let mut seen = std::collections::HashSet::new();
+        let mut live_targets: Vec<&str> = Vec::with_capacity(16);
 
         for g in groups {
-            let key = g.name.to_lowercase();
-            if self.frozen.contains_key(&key) {
-                // Clean up if all PIDs died
-                continue;
-            }
-            if win_sys::is_freeze_forbidden(&g.name) {
+            if self.is_frozen(&g.name) || win_sys::is_freeze_forbidden(&g.name) {
                 continue;
             }
             let is_target = cfg
@@ -154,13 +147,8 @@ impl FreezeManager {
             if !is_target {
                 continue;
             }
-            seen.insert(key.clone());
+            live_targets.push(&g.name_lower);
 
-            // 4 SENSORS:
-            // 1. Not foreground
-            // 2. CPU < 2% (not rendering/compiling/exporting)
-            // 3. Disk+Network I/O < 12.8 KB/s (not downloading/streaming/uploading)
-            // 4. Worth freezing (RAM >= 40 MB)
             let ram_mb = g.ram_bytes / 1_048_576;
             let is_truly_idle = !g.pids.contains(&fg)
                 && g.cpu_pct < IDLE_CPU_MAX_PCT
@@ -168,11 +156,23 @@ impl FreezeManager {
                 && ram_mb >= 40;
 
             if !is_truly_idle {
-                self.idle_since.remove(&key);
+                self.idle_since
+                    .retain(|(k, _)| !k.eq_ignore_ascii_case(&g.name));
                 continue;
             }
 
-            let start = *self.idle_since.entry(key.clone()).or_insert(now);
+            let start = match self
+                .idle_since
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&g.name))
+            {
+                Some((_, t)) => *t,
+                None => {
+                    self.idle_since.push((g.name_lower.clone(), now));
+                    now
+                }
+            };
+
             if now.duration_since(start) >= idle_required
                 && let Ok(n) = self.freeze_group(g, "Smart Auto-Freeze")
                 && n > 0
@@ -181,7 +181,8 @@ impl FreezeManager {
             }
         }
 
-        self.idle_since.retain(|k, _| seen.contains(k));
+        self.idle_since
+            .retain(|(k, _)| live_targets.iter().any(|live| live.eq_ignore_ascii_case(k)));
         newly_frozen
     }
 }

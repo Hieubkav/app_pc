@@ -1,31 +1,33 @@
 [package]
 name = "dev_vault"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
-description = "DevVault — Trình quản lý Prompt & Command hợp nhất viết bằng Rust + SQLite"
+description = "DevVault v2 — Bare-Metal Pure Rust Win32 Prompt & Command Manager"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
-    "Win32_Security",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [build-dependencies]
 winresource = "0.1"
-png = "0.17"
 
 [profile.release]
-opt-level = "s"
-lto = true
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"

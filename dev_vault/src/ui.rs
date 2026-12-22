@@ -1,1539 +1,1002 @@
-use std::collections::HashMap;
+//! Pure Rust + Win32 Native API UI for DevVault v2 (Bare-Metal).
+//! - Double-buffered GDI chrome + virtualized left list + native dark EDIT editor controls.
+//! - First Frame rendered before deferred init (tray, hotkey, dark chrome, async writer).
+//! - Single-Instance + Tray Resident + Global Hotkey Ctrl+Alt+V (< 1 ms toggle) + Working Set trim.
+
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
-use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Key, Modifiers, RichText,
-    Stroke, Vec2,
+use windows_sys::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, DT_CENTER, DT_LEFT, DT_RIGHT, EndPaint, HDC, InvalidateRect, PAINTSTRUCT,
+    SetBkColor, SetTextColor, UpdateWindow,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows_sys::Win32::UI::Controls::EM_SETCUEBANNER;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, SetFocus, TrackMouseEvent,
+    TRACKMOUSEEVENT, TME_LEAVE, UnregisterHotKey,
+};
+use windows_sys::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GWLP_USERDATA, HICON, IDC_ARROW,
+    IMAGE_ICON, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadCursorW, LoadImageW,
+    MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE, WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
-use crate::db::{
-    CommandItem, PromptItem, VaultDb, extract_variables, resolve_variables,
+use crate::gdi::{
+    self, ACCENT_SOFT, AMBER_SOFT, BG_CARD, BackBuffer, EMERALD_SOFT, ROSE_SOFT, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, ThemeGdi, pt_in, rect, s,
 };
-use crate::win_clip;
+use crate::store::{self, FLAG_PROMPT, VaultEntry, set_bit};
+use crate::win_clip::{
+    self, WINDOW_CLASS, WINDOW_TITLE, WM_APP_WAKE, local_timestamp, to_wide,
+};
 
-// === Refactoring UI Light-Mode Tokens (Crisp Daylight Slate + Single Indigo Brand) ===
-const BG_CANVAS: Color32 = Color32::from_rgb(248, 250, 252);     // #F8FAFC (Slate 50)
-const BG_SURFACE: Color32 = Color32::from_rgb(255, 255, 255);    // #FFFFFF (Pure White)
-const BG_WELL: Color32 = Color32::from_rgb(241, 245, 249);       // #F1F5F9 (Slate 100)
-const BG_SELECTED: Color32 = Color32::from_rgb(238, 242, 255);   // #EEF2FF (Indigo 50)
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(226, 232, 240); // #E2E8F0 (Slate 200)
-const BORDER_STRONG: Color32 = Color32::from_rgb(203, 213, 225); // #CBD5E1 (Slate 300)
+const WM_APP_TRAY: u32 = WM_APP + 1;
+const WM_APP_POST_INIT: u32 = WM_APP + 3;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_SETFONT: u32 = 0x0030;
+const WM_SETICON: u32 = 0x0080;
+const EN_CHANGE: u32 = 0x0300;
+const HOTKEY_ID: i32 = 1;
 
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(15, 23, 42);     // #0F172A (17.4:1 AAA)
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(71, 85, 105);  // #475569 (7.1:1 AAA)
-const TEXT_MUTED: Color32 = Color32::from_rgb(100, 116, 139);    // #64748B (4.8:1 AA)
+const IDC_SEARCH: usize = 3001;
+const IDC_TITLE: usize = 3002;
+const IDC_CATEGORY: usize = 3003;
+const IDC_BODY: usize = 3004;
 
-const BRAND: Color32 = Color32::from_rgb(79, 70, 229);           // #4F46E5 (Indigo 600)
-const BRAND_TINT_BG: Color32 = Color32::from_rgb(238, 242, 255); // #EEF2FF
-const BRAND_TINT_FG: Color32 = Color32::from_rgb(55, 48, 163);   // #3730A3 (10.5:1 AAA)
-
-const SUCCESS_BG: Color32 = Color32::from_rgb(236, 253, 245);    // #ECFDF5
-const SUCCESS_FG: Color32 = Color32::from_rgb(6, 95, 70);        // #065F46 (9.8:1 AAA)
-
-const AMBER_BG: Color32 = Color32::from_rgb(254, 243, 199);      // #FEF3C7
-const AMBER_FG: Color32 = Color32::from_rgb(180, 83, 9);         // #B45309
-
-const DANGER: Color32 = Color32::from_rgb(225, 29, 72);          // #E11D48
-const DANGER_BG: Color32 = Color32::from_rgb(255, 241, 242);     // #FFF1F2
-const DANGER_FG: Color32 = Color32::from_rgb(190, 18, 60);       // #BE123C
-
-const DEFAULT_CATEGORIES: &[&str] = &[
-    "Tất cả",
-    "Yêu thích",
-    "Git",
-    "Docker",
-    "Terminal",
-    "Node/NPM",
-    "Database",
-    "DevOps",
-    "Custom",
-];
+const TRAY_SHOW: usize = 4001;
+const TRAY_QUIT: usize = 4002;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveSection {
-    Prompts,
+enum Tab {
     Commands,
+    Prompts,
 }
 
-#[derive(Debug, Clone)]
-enum ModalState {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
     None,
-    EditPrompt {
-        id: Option<String>,
-        key_name: String,
-        detail_content: String,
-        is_favorite: bool,
-    },
-    EditCommand {
-        id: Option<String>,
-        title: String,
-        command: String,
-        category: String,
-        description: String,
-        tags_text: String,
-        is_favorite: bool,
-    },
-    FillVariables {
-        cmd: CommandItem,
-        vars: Vec<String>,
-        values: HashMap<String, String>,
-    },
-    ConfirmDelete {
-        is_prompt: bool,
-        id: String,
-        title: String,
-    },
+    Tab(Tab),
+    NewItem,
+    HideTray,
+    Select(usize),
+    CopySelected,
+    ToggleFav(usize),
+    SaveSelected,
+    DeleteSelected,
+    ToggleFavFilter,
 }
 
-pub struct DevVaultApp {
-    db: VaultDb,
-    section: ActiveSection,
-    commands: Vec<CommandItem>,
-    prompts: Vec<PromptItem>,
-    search: String,
-    focus_search_next: bool,
-    selected_category: String,
-    selected_prompt_id: Option<String>,
-    modal: ModalState,
-    copied_flash: Option<(String, Instant)>,
+struct Hit {
+    r: RECT,
+    a: Action,
+}
+
+struct App {
+    hwnd: HWND,
+    hinst: HINSTANCE,
+    icon: HICON,
+    gdi: ThemeGdi,
+    back: BackBuffer,
+    tray_nid: NOTIFYICONDATAW,
+    tray_added: bool,
+    quit_flag: bool,
+
+    entries: Vec<VaultEntry>,
+    active_tab: Tab,
+    fav_only: bool,
+    filter_lower: String,
+    filtered_idxs: Vec<usize>,
+    selected_idx: Option<usize>,
+    list_scroll: i32,
+    max_scroll: i32,
+
+    ed_search: HWND,
+    ed_title: HWND,
+    ed_cat: HWND,
+    ed_body: HWND,
+    editors_ready: bool,
+    suppress_change: bool,
+    dirty_editor: bool,
+
     toast: Option<(String, bool, Instant)>,
+    hits: Vec<Hit>,
+    hover_action: Action,
+    tracking_mouse: bool,
+    first_frame_us: u64,
+    t_start: Instant,
+    report_bench: bool,
+    start_minimized: bool,
 }
 
-impl DevVaultApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        setup_light_theme_and_fonts(&cc.egui_ctx);
+#[inline]
+unsafe fn get_app(hwnd: HWND) -> Option<&'static mut App> {
+    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut App;
+    if p.is_null() { None } else { Some(unsafe { &mut *p }) }
+}
 
-        let db = VaultDb::open().expect("Không thể mở SQLite DB tại E:\\mini-app\\dev_vault.db");
-        let commands = db.list_commands();
-        let prompts = db.list_prompts();
-        let selected_prompt_id = prompts.first().map(|p| p.id.clone());
+#[inline]
+fn trim_ws() {
+    unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
+}
 
-        Self {
-            db,
-            section: ActiveSection::Prompts,
-            commands,
-            prompts,
-            search: String::new(),
-            focus_search_next: false,
-            selected_category: "Tất cả".into(),
-            selected_prompt_id,
-            modal: ModalState::None,
-            copied_flash: None,
-            toast: None,
+pub fn run_app(start_minimized: bool, t_start: Instant) {
+    let report_bench = std::env::args().any(|a| a == "--bench-startup");
+    let (entries, initial_hash) = store::load_or_migrate_vault();
+
+    let hinst = unsafe { GetModuleHandleW(null()) };
+    let cls_w = to_wide(WINDOW_CLASS);
+    let title_w = to_wide(WINDOW_TITLE);
+
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: 0,
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: null_mut(),
+        hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: cls_w.as_ptr(),
+        hIconSm: null_mut(),
+    };
+    unsafe { RegisterClassExW(&wc) };
+
+    let sys_dpi = unsafe { GetDpiForSystem() }.max(96);
+    let sx = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let sy = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let win_w = s(1040, sys_dpi).min((sx - 24).max(800));
+    let win_h = s(700, sys_dpi).min((sy - 48).max(560));
+    let px = if sx > win_w { (sx - win_w) / 2 } else { CW_USEDEFAULT };
+    let py = if sy > win_h { (sy - win_h) / 2 } else { CW_USEDEFAULT };
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0, cls_w.as_ptr(), title_w.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            px, py, win_w, win_h,
+            null_mut(), null_mut(), hinst, null(),
+        )
+    };
+    if hwnd.is_null() {
+        return;
+    }
+
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let gdi = unsafe { ThemeGdi::new(dpi) };
+
+    let mut app = Box::new(App {
+        hwnd,
+        hinst,
+        icon: null_mut(),
+        gdi,
+        back: BackBuffer::new(),
+        tray_nid: unsafe { zeroed() },
+        tray_added: false,
+        quit_flag: false,
+        entries,
+        active_tab: Tab::Commands,
+        fav_only: false,
+        filter_lower: String::new(),
+        filtered_idxs: Vec::with_capacity(64),
+        selected_idx: None,
+        list_scroll: 0,
+        max_scroll: 0,
+        ed_search: null_mut(),
+        ed_title: null_mut(),
+        ed_cat: null_mut(),
+        ed_body: null_mut(),
+        editors_ready: false,
+        suppress_change: false,
+        dirty_editor: false,
+        toast: None,
+        hits: Vec::with_capacity(64),
+        hover_action: Action::None,
+        tracking_mouse: false,
+        first_frame_us: 0,
+        t_start,
+        report_bench,
+        start_minimized,
+    });
+    app.rebuild_filter();
+    app.selected_idx = app.filtered_idxs.first().copied();
+
+    let ptr = Box::into_raw(app);
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize) };
+
+    // First Frame painted BEFORE tray, hotkey, icon decode, DWM, or background writer!
+    if !start_minimized {
+        unsafe {
+            ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
+        }
+    }
+    let ff = t_start.elapsed().as_micros() as u64;
+    unsafe {
+        (*ptr).first_frame_us = ff;
+        if report_bench {
+            println!("FIRST_FRAME_US={ff}");
+        }
+        PostMessageW(hwnd, WM_APP_POST_INIT, initial_hash as usize, 0);
+    }
+
+    let mut msg: MSG = unsafe { zeroed() };
+    loop {
+        if unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } <= 0 {
+            break;
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
 
-    fn reload_all(&mut self) {
-        self.commands = self.db.list_commands();
-        self.prompts = self.db.list_prompts();
-        if let Some(ref sel) = self.selected_prompt_id {
-            if !self.prompts.iter().any(|p| &p.id == sel) {
-                self.selected_prompt_id = self.prompts.first().map(|p| p.id.clone());
+    let _ = unsafe { Box::from_raw(ptr) };
+    store::shutdown_writer();
+}
+
+impl App {
+    unsafe fn deferred_init(&mut self, initial_hash: u64) {
+        store::init_writer(initial_hash);
+
+        let icon = unsafe {
+            LoadImageW(self.hinst, 1usize as *const u16, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED) as HICON
+        };
+        if !icon.is_null() {
+            self.icon = icon;
+            unsafe {
+                SendMessageW(self.hwnd, WM_SETICON, 1, icon as isize);
+                SendMessageW(self.hwnd, WM_SETICON, 0, icon as isize);
+            }
+        }
+
+        if !self.start_minimized {
+            unsafe { win_clip::apply_dark_window_chrome(self.hwnd, gdi::BORDER) };
+        }
+
+        // Native System Tray (dynamic shell32.dll)
+        let mut nid: NOTIFYICONDATAW = unsafe { zeroed() };
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = self.hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_APP_TRAY;
+        nid.hIcon = self.icon;
+        for (i, ch) in "DevVault v2 — Ctrl+Alt+V bật nhanh".encode_utf16().take(127).enumerate() {
+            nid.szTip[i] = ch;
+        }
+        if unsafe { win_clip::shell_notify_icon(NIM_ADD, &nid) } {
+            self.tray_nid = nid;
+            self.tray_added = true;
+        }
+
+        // Global Hotkey Ctrl+Alt+V (< 1 ms show/hide!)
+        unsafe {
+            let _ = RegisterHotKey(self.hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'V' as u32);
+        }
+
+        unsafe {
+            self.ensure_editors();
+            self.load_selected_into_editors();
+            self.layout_editors();
+        }
+        if self.start_minimized {
+            unsafe { self.back.destroy() };
+            trim_ws();
+        }
+        if self.report_bench {
+            println!(
+                "STARTUP_REPORT: first_frame_ms={:.2} deferred_init_ms={:.2}",
+                self.first_frame_us as f64 / 1000.0,
+                self.t_start.elapsed().as_micros() as f64 / 1000.0
+            );
+        }
+        self.invalidate();
+    }
+
+    unsafe fn ensure_editors(&mut self) {
+        if self.editors_ready { return; }
+        let cls = to_wide("EDIT");
+        let mk = |id: usize, extra_style: u32| -> HWND {
+            unsafe {
+                CreateWindowExW(
+                    WS_EX_CLIENTEDGE, cls.as_ptr(), null(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | extra_style,
+                    0, 0, 10, 10, self.hwnd, id as _, self.hinst, null(),
+                )
+            }
+        };
+        self.ed_search = mk(IDC_SEARCH, ES_AUTOHSCROLL as u32);
+        self.ed_title = mk(IDC_TITLE, ES_AUTOHSCROLL as u32);
+        self.ed_cat = mk(IDC_CATEGORY, ES_AUTOHSCROLL as u32);
+        self.ed_body = mk(IDC_BODY, (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL);
+        unsafe {
+            self.apply_editor_fonts();
+            let q = to_wide("Tìm nhanh Command / Prompt...");
+            SendMessageW(self.ed_search, EM_SETCUEBANNER, 1, q.as_ptr() as isize);
+            let t = to_wide("Tiêu đề...");
+            SendMessageW(self.ed_title, EM_SETCUEBANNER, 1, t.as_ptr() as isize);
+            let c = to_wide("Nhóm (Git, Docker, SQL...)");
+            SendMessageW(self.ed_cat, EM_SETCUEBANNER, 1, c.as_ptr() as isize);
+        }
+        self.editors_ready = true;
+    }
+
+    unsafe fn apply_editor_fonts(&self) {
+        unsafe {
+            SendMessageW(self.ed_search, WM_SETFONT, self.gdi.f_body as usize, 1);
+            SendMessageW(self.ed_title, WM_SETFONT, self.gdi.f_body_bold as usize, 1);
+            SendMessageW(self.ed_cat, WM_SETFONT, self.gdi.f_body as usize, 1);
+            SendMessageW(self.ed_body, WM_SETFONT, self.gdi.f_mono as usize, 1);
+        }
+    }
+
+    unsafe fn layout_editors(&self) {
+        if !self.editors_ready { return; }
+        let mut rc: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        let dpi = self.gdi.dpi;
+        let pad = s(16, dpi);
+        let hdr_h = s(56, dpi);
+        let list_w = s(310, dpi);
+        let search_y = hdr_h + s(12, dpi);
+        let search_w = list_w - s(40, dpi);
+        unsafe {
+            MoveWindow(self.ed_search, pad, search_y, search_w, s(28, dpi), 1);
+        }
+
+        let rx = pad + list_w + s(14, dpi);
+        let rw = (cw - pad - rx).max(160);
+        let ry = hdr_h + s(12, dpi);
+        let cat_w = s(150, dpi);
+        let title_w = (rw - cat_w - s(8, dpi)).max(100);
+        unsafe {
+            MoveWindow(self.ed_title, rx, ry + s(24, dpi), title_w, s(28, dpi), 1);
+            MoveWindow(self.ed_cat, rx + title_w + s(8, dpi), ry + s(24, dpi), cat_w, s(28, dpi), 1);
+            let body_y = ry + s(74, dpi);
+            let body_h = (ch - pad - s(48, dpi) - body_y).max(80);
+            MoveWindow(self.ed_body, rx, body_y, rw, body_h, 1);
+        }
+    }
+
+    fn read_edit(&self, h: HWND) -> String {
+        if h.is_null() { return String::new(); }
+        let len = unsafe { GetWindowTextLengthW(h) };
+        if len <= 0 { return String::new(); }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let got = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
+        String::from_utf16_lossy(&buf[..got.max(0) as usize])
+    }
+
+    fn set_edit(&self, h: HWND, text: &str) {
+        if h.is_null() { return; }
+        let w = to_wide(text);
+        unsafe { SetWindowTextW(h, w.as_ptr()) };
+    }
+
+    fn load_selected_into_editors(&mut self) {
+        if !self.editors_ready { return; }
+        self.suppress_change = true;
+        let data = if let Some(idx) = self.selected_idx
+            && let Some(e) = self.entries.get_mut(idx)
+        {
+            let body = store::load_body_lazy(e).to_string();
+            let body_crlf = if body.contains("\r\n") {
+                body
+            } else {
+                body.replace('\n', "\r\n")
+            };
+            Some((e.title.clone(), e.category.clone(), body_crlf))
+        } else {
+            None
+        };
+        if let Some((title, cat, body_crlf)) = data {
+            self.set_edit(self.ed_title, &title);
+            self.set_edit(self.ed_cat, &cat);
+            self.set_edit(self.ed_body, &body_crlf);
+        } else {
+            self.set_edit(self.ed_title, "");
+            self.set_edit(self.ed_cat, "");
+            self.set_edit(self.ed_body, "");
+        }
+        self.dirty_editor = false;
+        self.suppress_change = false;
+    }
+
+    fn rebuild_filter(&mut self) {
+        let want_prompt = self.active_tab == Tab::Prompts;
+        self.filtered_idxs.clear();
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.is_prompt() != want_prompt {
+                continue;
+            }
+            if self.fav_only && !e.is_favorite() {
+                continue;
+            }
+            if !self.filter_lower.is_empty() && !e.search_lower.contains(&self.filter_lower) {
+                continue;
+            }
+            self.filtered_idxs.push(i);
+        }
+    }
+
+    fn set_toast(&mut self, msg: String, is_err: bool) {
+        self.toast = Some((msg, is_err, Instant::now()));
+    }
+
+    fn invalidate(&self) {
+        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+    }
+
+    fn save_current_item(&mut self) {
+        let Some(idx) = self.selected_idx else { return };
+        let title = self.read_edit(self.ed_title).trim().to_string();
+        let cat = self.read_edit(self.ed_cat).trim().to_string();
+        let body = self.read_edit(self.ed_body).replace("\r\n", "\n");
+        if title.is_empty() {
+            self.set_toast("Tiêu đề không được để trống.".into(), true);
+            self.invalidate();
+            return;
+        }
+        if let Some(e) = self.entries.get_mut(idx) {
+            e.title = title;
+            e.category = if cat.is_empty() {
+                if e.is_prompt() { "Prompt".into() } else { "Custom".into() }
+            } else {
+                cat
+            };
+            e.updated_at = local_timestamp();
+            e.rebuild_search_and_preview(&body);
+            e.body = Some(body.clone());
+            store::write_shard_async(e.id.clone(), e.content_hash, body);
+        }
+        let target_id = self.entries[idx].id.clone();
+        store::sort_entries(&mut self.entries);
+        store::save_index_async(&self.entries);
+        self.rebuild_filter();
+        self.selected_idx = self.entries.iter().position(|e| e.id == target_id);
+        self.dirty_editor = false;
+        self.set_toast("Đã lưu (Async Binary O(1)).".into(), false);
+        self.invalidate();
+    }
+
+    fn create_new_item(&mut self) {
+        let is_prompt = self.active_tab == Tab::Prompts;
+        let now = local_timestamp();
+        let mut e = VaultEntry {
+            id: store::new_id(if is_prompt { "prm" } else { "cmd" }),
+            flags: set_bit(0, FLAG_PROMPT, is_prompt),
+            content_hash: 0,
+            title: if is_prompt { "Prompt mới".into() } else { "Command mới".into() },
+            category: if is_prompt { "Prompt".into() } else { "Custom".into() },
+            description: String::new(),
+            preview: String::new(),
+            updated_at: now.clone(),
+            created_at: now,
+            search_lower: String::new(),
+            body: Some(String::new()),
+        };
+        e.rebuild_search_and_preview("");
+        let id = e.id.clone();
+        self.entries.insert(0, e);
+        store::save_index_async(&self.entries);
+        self.rebuild_filter();
+        self.selected_idx = self.entries.iter().position(|x| x.id == id);
+        self.list_scroll = 0;
+        self.load_selected_into_editors();
+        unsafe { SetFocus(self.ed_title) };
+        self.set_toast("Đã tạo mục mới — nhập xong bấm Lưu.".into(), false);
+        self.invalidate();
+    }
+
+    fn delete_selected_item(&mut self) {
+        let Some(idx) = self.selected_idx else { return };
+        if idx >= self.entries.len() { return; }
+        let removed = self.entries.remove(idx);
+        store::delete_shard_async(removed.id);
+        store::save_index_async(&self.entries);
+        self.rebuild_filter();
+        self.selected_idx = self.filtered_idxs.first().copied();
+        self.load_selected_into_editors();
+        self.set_toast(format!("Đã xóa: {}", removed.title), false);
+        self.invalidate();
+    }
+
+    fn copy_selected(&mut self) {
+        let body = if self.editors_ready {
+            self.read_edit(self.ed_body).replace("\r\n", "\n")
+        } else if let Some(idx) = self.selected_idx {
+            store::load_body_lazy(&mut self.entries[idx]).to_string()
+        } else {
+            return;
+        };
+        if body.trim().is_empty() {
+            self.set_toast("Nội dung trống, không có gì để copy.".into(), true);
+        } else if win_clip::copy_text_to_clipboard(&body) {
+            self.set_toast(format!("Đã copy {} ký tự vào Clipboard!", body.chars().count()), false);
+        } else {
+            self.set_toast("Không mở được Clipboard.".into(), true);
+        }
+        self.invalidate();
+    }
+
+    unsafe fn hide_to_tray(&mut self) {
+        unsafe {
+            ShowWindow(self.hwnd, SW_HIDE);
+            self.back.destroy();
+        }
+        trim_ws();
+    }
+
+    unsafe fn show_fast(&mut self) {
+        unsafe {
+            ShowWindow(self.hwnd, SW_RESTORE);
+            ShowWindow(self.hwnd, SW_SHOW);
+            SetForegroundWindow(self.hwnd);
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+
+    unsafe fn toggle_hotkey(&mut self) {
+        let vis = unsafe { IsWindowVisible(self.hwnd) != 0 };
+        let fg = unsafe { GetForegroundWindow() == self.hwnd };
+        if vis && fg {
+            unsafe { self.hide_to_tray() };
+        } else {
+            unsafe { self.show_fast() };
+        }
+    }
+
+    unsafe fn handle_action(&mut self, a: Action) {
+        match a {
+            Action::None => {}
+            Action::Tab(t) => {
+                if self.active_tab != t {
+                    self.active_tab = t;
+                    self.list_scroll = 0;
+                    self.rebuild_filter();
+                    self.selected_idx = self.filtered_idxs.first().copied();
+                    self.load_selected_into_editors();
+                    self.invalidate();
+                }
+            }
+            Action::NewItem => self.create_new_item(),
+            Action::HideTray => unsafe { self.hide_to_tray() },
+            Action::ToggleFavFilter => {
+                self.fav_only = !self.fav_only;
+                self.list_scroll = 0;
+                self.rebuild_filter();
+                self.invalidate();
+            }
+            Action::Select(idx) => {
+                if self.selected_idx != Some(idx) {
+                    self.selected_idx = Some(idx);
+                    self.load_selected_into_editors();
+                    self.invalidate();
+                }
+            }
+            Action::ToggleFav(idx) => {
+                if let Some(e) = self.entries.get_mut(idx) {
+                    e.toggle_favorite();
+                    e.updated_at = local_timestamp();
+                    let id = e.id.clone();
+                    store::sort_entries(&mut self.entries);
+                    store::save_index_async(&self.entries);
+                    self.rebuild_filter();
+                    self.selected_idx = self.entries.iter().position(|x| x.id == id);
+                    self.invalidate();
+                }
+            }
+            Action::CopySelected => self.copy_selected(),
+            Action::SaveSelected => self.save_current_item(),
+            Action::DeleteSelected => self.delete_selected_item(),
+        }
+    }
+
+    unsafe fn paint(&mut self, screen_dc: HDC) {
+        let mut rc: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        if cw <= 0 || ch <= 0 { return; }
+
+        let dpi = self.gdi.dpi;
+        let hdc = unsafe { self.back.ensure(screen_dc, cw, ch) };
+        self.hits.clear();
+
+        unsafe { self.gdi.fill_rect(hdc, &rc, self.gdi.br_canvas) };
+
+        let pad = s(16, dpi);
+        let hdr_h = s(56, dpi);
+
+        // Top Header
+        unsafe {
+            self.gdi.fill_rect(hdc, &rect(0, 0, cw, hdr_h), self.gdi.br_shell);
+            self.gdi.hline(hdc, 0, cw, hdr_h - 1, self.gdi.pen_border);
+            self.gdi.text(hdc, "DevVault", &rect(pad, s(12, dpi), pad + s(96, dpi), hdr_h - s(12, dpi)), self.gdi.f_brand, TEXT_PRIMARY, DT_LEFT);
+        }
+
+        // Segmented Tabs
+        let cmd_cnt = self.entries.iter().filter(|e| !e.is_prompt()).count();
+        let prm_cnt = self.entries.iter().filter(|e| e.is_prompt()).count();
+        let t1 = rect(pad + s(106, dpi), s(13, dpi), pad + s(238, dpi), hdr_h - s(13, dpi));
+        let t2 = rect(t1.right + s(6, dpi), s(13, dpi), t1.right + s(132, dpi), hdr_h - s(13, dpi));
+        unsafe {
+            self.draw_tab(hdc, t1, &format!("Commands ({cmd_cnt})"), self.active_tab == Tab::Commands, Action::Tab(Tab::Commands));
+            self.draw_tab(hdc, t2, &format!("Prompts ({prm_cnt})"), self.active_tab == Tab::Prompts, Action::Tab(Tab::Prompts));
+        }
+
+        // Right Header Buttons
+        let hide_r = rect(cw - pad - s(102, dpi), s(14, dpi), cw - pad, hdr_h - s(14, dpi));
+        let new_r = rect(hide_r.left - s(106, dpi), s(14, dpi), hide_r.left - s(8, dpi), hdr_h - s(14, dpi));
+        unsafe {
+            self.draw_btn(hdc, new_r, "+ Thêm mới", true, false, Action::NewItem);
+            self.draw_btn(hdc, hide_r, "Ẩn khay", false, false, Action::HideTray);
+        }
+
+        // Left Sidebar: Search (native EDIT sits at pad, hdr_h+12) + Fav star + Virtualized list
+        let list_w = s(310, dpi);
+        let fav_btn = rect(pad + list_w - s(32, dpi), hdr_h + s(12, dpi), pad + list_w, hdr_h + s(40, dpi));
+        unsafe {
+            self.gdi.round_box(
+                hdc, &fav_btn, s(6, dpi),
+                if self.fav_only { self.gdi.br_accent_tint } else { self.gdi.br_card },
+                Some(if self.fav_only { self.gdi.pen_accent } else { self.gdi.pen_border }),
+            );
+            self.gdi.text(hdc, "★", &fav_btn, self.gdi.f_body_bold, if self.fav_only { AMBER_SOFT } else { TEXT_MUTED }, DT_CENTER);
+        }
+        self.hits.push(Hit { r: fav_btn, a: Action::ToggleFavFilter });
+
+        let list_r = rect(pad, hdr_h + s(48, dpi), pad + list_w, ch - pad);
+        unsafe {
+            self.gdi.round_box(hdc, &list_r, s(8, dpi), self.gdi.br_card, Some(self.gdi.pen_border));
+        }
+
+        let row_h = s(52, dpi);
+        let vis_rows = ((list_r.bottom - list_r.top - s(8, dpi)) / row_h).max(1) as usize;
+        self.max_scroll = self.filtered_idxs.len().saturating_sub(vis_rows) as i32;
+        self.list_scroll = self.list_scroll.clamp(0, self.max_scroll);
+
+        if self.filtered_idxs.is_empty() {
+            unsafe {
+                self.gdi.text(
+                    hdc, "Không có mục nào khớp.",
+                    &rect(list_r.left + s(12, dpi), list_r.top + s(12, dpi), list_r.right - s(12, dpi), list_r.top + s(40, dpi)),
+                    self.gdi.f_small, TEXT_MUTED, DT_LEFT,
+                );
             }
         } else {
-            self.selected_prompt_id = self.prompts.first().map(|p| p.id.clone());
+            let mut slice_copy = Vec::with_capacity(vis_rows);
+            for &idx in self.filtered_idxs.iter().skip(self.list_scroll as usize).take(vis_rows) {
+                let e = &self.entries[idx];
+                slice_copy.push((idx, e.title.clone(), e.preview.clone(), e.category.clone(), e.is_favorite(), e.has_vars()));
+            }
+            for (k, (orig_idx, title, preview, cat, fav, has_vars)) in slice_copy.iter().enumerate() {
+                let y = list_r.top + s(4, dpi) + (k as i32) * row_h;
+                let rr = rect(list_r.left + s(4, dpi), y, list_r.right - s(4, dpi), y + row_h - s(2, dpi));
+                let sel = self.selected_idx == Some(*orig_idx);
+                let hov = self.hover_action == Action::Select(*orig_idx);
+                if sel || hov {
+                    unsafe {
+                        self.gdi.round_box(hdc, &rr, s(6, dpi), if sel { self.gdi.br_selected } else { self.gdi.br_hover }, if sel { Some(self.gdi.pen_accent) } else { None });
+                    }
+                }
+                let star_r = rect(rr.right - s(28, dpi), y + s(4, dpi), rr.right - s(4, dpi), y + s(26, dpi));
+                unsafe {
+                    self.gdi.text(hdc, title, &rect(rr.left + s(10, dpi), y + s(4, dpi), star_r.left, y + s(26, dpi)), self.gdi.f_body_bold, TEXT_PRIMARY, DT_LEFT);
+                    self.gdi.text(hdc, if *fav { "★" } else { "☆" }, &star_r, self.gdi.f_small_bold, if *fav { AMBER_SOFT } else { TEXT_MUTED }, DT_CENTER);
+                    let sub = if *has_vars { format!("[{}]  ·  {preview}", cat) } else { preview.clone() };
+                    self.gdi.text(hdc, &sub, &rect(rr.left + s(10, dpi), y + s(26, dpi), rr.right - s(10, dpi), y + row_h - s(4, dpi)), self.gdi.f_small, TEXT_MUTED, DT_LEFT);
+                }
+                self.hits.push(Hit { r: rr, a: Action::Select(*orig_idx) });
+                self.hits.push(Hit { r: star_r, a: Action::ToggleFav(*orig_idx) });
+            }
         }
-    }
 
-    fn copy_with_feedback(&mut self, id: &str, text: &str, label: &str) {
-        if win_clip::copy_text_to_clipboard(text) {
-            self.copied_flash = Some((id.to_string(), Instant::now()));
-            self.toast = Some((format!("Đã sao chép: {label}"), false, Instant::now()));
+        // Right Pane Labels & Action Bar (native EDIT boxes sit cleanly inside!)
+        let rx = pad + list_w + s(14, dpi);
+        let rw = (cw - pad - rx).max(160);
+        let ry = hdr_h + s(12, dpi);
+        let cat_w = s(150, dpi);
+        let title_w = (rw - cat_w - s(8, dpi)).max(100);
+        unsafe {
+            self.gdi.text(hdc, "Tiêu đề", &rect(rx, ry, rx + title_w, ry + s(20, dpi)), self.gdi.f_small_bold, TEXT_SECONDARY, DT_LEFT);
+            self.gdi.text(hdc, "Phân loại", &rect(rx + title_w + s(8, dpi), ry, rx + rw, ry + s(20, dpi)), self.gdi.f_small_bold, TEXT_SECONDARY, DT_LEFT);
+            let body_lbl = if self.active_tab == Tab::Prompts { "Nội dung Prompt (hỗ trợ <biến> / [biến])" } else { "Lệnh Command (hỗ trợ <biến> / [biến])" };
+            self.gdi.text(hdc, body_lbl, &rect(rx, ry + s(54, dpi), rx + rw, ry + s(72, dpi)), self.gdi.f_small_bold, TEXT_SECONDARY, DT_LEFT);
+        }
+
+        // Bottom Action Bar inside Right Pane
+        let bar_y = ch - pad - s(38, dpi);
+        let b_copy = rect(rx, bar_y, rx + s(142, dpi), bar_y + s(38, dpi));
+        let b_save = rect(b_copy.right + s(8, dpi), bar_y, b_copy.right + s(106, dpi), bar_y + s(38, dpi));
+        let b_del = rect(b_save.right + s(8, dpi), bar_y, b_save.right + s(84, dpi), bar_y + s(38, dpi));
+        unsafe {
+            self.draw_btn(hdc, b_copy, "Copy Clipboard", true, false, Action::CopySelected);
+            self.draw_btn(hdc, b_save, if self.dirty_editor { "Lưu *" } else { "Lưu" }, false, false, Action::SaveSelected);
+            self.draw_btn(hdc, b_del, "Xóa", false, true, Action::DeleteSelected);
+        }
+
+        let st_r = rect(b_del.right + s(10, dpi), bar_y, cw - pad, bar_y + s(38, dpi));
+        if let Some((msg, is_err, ts)) = &self.toast
+            && ts.elapsed() < Duration::from_secs(12)
+        {
+            unsafe { self.gdi.text(hdc, msg, &st_r, self.gdi.f_small_bold, if *is_err { ROSE_SOFT } else { EMERALD_SOFT }, DT_RIGHT) };
         } else {
-            self.toast = Some(("Không thể truy cập Clipboard Windows.".into(), true, Instant::now()));
+            let txt = format!("Sharded Bin · Ctrl+Alt+V · {}µs", self.first_frame_us);
+            unsafe { self.gdi.text(hdc, &txt, &st_r, self.gdi.f_small, TEXT_MUTED, DT_RIGHT) };
         }
+
+        unsafe { self.back.blit_to(screen_dc) };
     }
 
-    fn is_recently_copied(&self, id: &str) -> bool {
-        self.copied_flash
-            .as_ref()
-            .map(|(cid, ts)| cid == id && ts.elapsed() < Duration::from_millis(1600))
-            .unwrap_or(false)
+    unsafe fn draw_tab(&mut self, hdc: HDC, r: RECT, label: &str, active: bool, a: Action) {
+        let hov = self.hover_action == a;
+        let br = if active { self.gdi.br_accent_tint } else if hov { self.gdi.br_card } else { self.gdi.br_shell };
+        let pen = if active { Some(self.gdi.pen_accent) } else { None };
+        unsafe {
+            self.gdi.round_box(hdc, &r, s(6, self.gdi.dpi), br, pen);
+            self.gdi.text(hdc, label, &r, self.gdi.f_small_bold, if active { ACCENT_SOFT } else { TEXT_SECONDARY }, DT_CENTER);
+        }
+        self.hits.push(Hit { r, a });
     }
 
-    fn open_new_modal(&mut self) {
-        match self.section {
-            ActiveSection::Prompts => {
-                self.modal = ModalState::EditPrompt {
-                    id: None,
-                    key_name: String::new(),
-                    detail_content: String::new(),
-                    is_favorite: false,
-                };
-            }
-            ActiveSection::Commands => {
-                let default_cat = if self.selected_category == "Tất cả"
-                    || self.selected_category == "Yêu thích"
-                {
-                    "Custom".into()
-                } else {
-                    self.selected_category.clone()
-                };
-                self.modal = ModalState::EditCommand {
-                    id: None,
-                    title: String::new(),
-                    command: String::new(),
-                    category: default_cat,
-                    description: String::new(),
-                    tags_text: String::new(),
-                    is_favorite: false,
-                };
+    unsafe fn draw_btn(&mut self, hdc: HDC, r: RECT, label: &str, primary: bool, danger: bool, a: Action) {
+        let hov = self.hover_action == a;
+        let (br, pen, col) = if primary {
+            (self.gdi.br_accent, None, TEXT_PRIMARY)
+        } else if danger {
+            (self.gdi.br_rose_tint, if hov { Some(self.gdi.pen_rose) } else { None }, ROSE_SOFT)
+        } else {
+            (if hov { self.gdi.br_hover } else { self.gdi.br_card }, Some(self.gdi.pen_border), TEXT_PRIMARY)
+        };
+        unsafe {
+            self.gdi.round_box(hdc, &r, s(6, self.gdi.dpi), br, pen);
+            self.gdi.text(hdc, label, &r, self.gdi.f_small_bold, col, DT_CENTER);
+        }
+        self.hits.push(Hit { r, a });
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> Option<Action> {
+        for h in self.hits.iter().rev() {
+            if pt_in(&h.r, x, y) {
+                return Some(h.a);
             }
         }
+        None
     }
 }
 
-impl eframe::App for DevVaultApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Keyboard shortcuts: Ctrl+K (search), Ctrl+1 (Prompts), Ctrl+2 (Commands), Ctrl+N (New), Esc (close modal)
-        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K)) {
-            self.focus_search_next = true;
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_GETMINMAXINFO => {
+            let mmi = lp as *mut MINMAXINFO;
+            if !mmi.is_null() {
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                unsafe {
+                    (*mmi).ptMinTrackSize.x = s(860, dpi);
+                    (*mmi).ptMinTrackSize.y = s(560, dpi);
+                }
+            }
+            0
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Num1)) {
-            self.section = ActiveSection::Prompts;
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = unsafe { zeroed() };
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                unsafe { app.paint(hdc) };
+            }
+            unsafe { EndPaint(hwnd, &ps) };
+            0
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Num2)) {
-            self.section = ActiveSection::Commands;
+        WM_SIZE => {
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                unsafe { app.layout_editors() };
+                app.invalidate();
+            }
+            0
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::N))
-            && matches!(self.modal, ModalState::None)
-        {
-            self.open_new_modal();
+        WM_DPICHANGED => {
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                let new_dpi = (wp & 0xFFFF) as u32;
+                unsafe {
+                    app.gdi.rebuild_for_dpi(new_dpi.max(96));
+                    app.apply_editor_fonts();
+                }
+                let sug = lp as *const RECT;
+                if !sug.is_null() {
+                    let r = unsafe { *sug };
+                    unsafe { MoveWindow(hwnd, r.left, r.top, r.right - r.left, r.bottom - r.top, 1) };
+                }
+                unsafe { app.layout_editors() };
+                app.invalidate();
+            }
+            0
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-            && !matches!(self.modal, ModalState::None)
-        {
-            self.modal = ModalState::None;
+        WM_CTLCOLOREDIT => {
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                let hdc = wp as HDC;
+                unsafe {
+                    SetTextColor(hdc, TEXT_PRIMARY);
+                    SetBkColor(hdc, BG_CARD as COLORREF);
+                }
+                return app.gdi.br_card as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
-
-        // Keep flash/toast animations crisp without spinning CPU
-        if self.copied_flash.is_some() || self.toast.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
-
-        // ================= TOP NAVIGATION SHELL (BRIGHT PURE WHITE) =================
-        egui::TopBottomPanel::top("top_bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(20, 12)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    // Brand
-                    ui.label(
-                        RichText::new("DevVault")
-                            .size(18.5)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(14.0);
-
-                    // Segmented Section Switcher (Prompts / Commands)
-                    egui::Frame::new()
-                        .fill(BG_WELL)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                section_pill(
-                                    ui,
-                                    &mut self.section,
-                                    ActiveSection::Prompts,
-                                    &format!("Prompts ({})", self.prompts.len()),
-                                );
-                                section_pill(
-                                    ui,
-                                    &mut self.section,
-                                    ActiveSection::Commands,
-                                    &format!("Commands ({})", self.commands.len()),
-                                );
-                            });
-                        });
-
-                    ui.add_space(14.0);
-
-                    // Clean Light Search Pill
-                    egui::Frame::new()
-                        .fill(BG_WELL)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let search_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.search)
-                                        .frame(false)
-                                        .hint_text("Tìm nhanh... (Ctrl+K)")
-                                        .desired_width(270.0)
-                                        .margin(egui::Margin::symmetric(4, 5)),
-                                );
-                                if self.focus_search_next {
-                                    search_resp.request_focus();
-                                    self.focus_search_next = false;
-                                }
-                                if !self.search.is_empty()
-                                    && ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("✕").size(12.0).color(TEXT_MUTED),
-                                            )
-                                            .fill(Color32::TRANSPARENT),
-                                        )
-                                        .on_hover_text("Xóa tìm kiếm")
-                                        .clicked()
-                                {
-                                    self.search.clear();
-                                }
-                            });
-                        });
-
-                    // Right Actions: Secondary Backup + Single Solid Primary CTA (RUI-031)
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let cta_label = match self.section {
-                            ActiveSection::Prompts => "+ Thêm Prompt",
-                            ActiveSection::Commands => "+ Thêm Lệnh",
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(cta_label)
-                                        .size(13.0)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(BRAND)
-                                .corner_radius(CornerRadius::same(7))
-                                .min_size(Vec2::new(118.0, 32.0)),
-                            )
-                            .clicked()
-                        {
-                            self.open_new_modal();
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as usize;
+            let code = ((wp >> 16) & 0xFFFF) as u32;
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                if code == EN_CHANGE && !app.suppress_change {
+                    if id == IDC_SEARCH {
+                        app.filter_lower = app.read_edit(app.ed_search).trim().to_ascii_lowercase();
+                        app.list_scroll = 0;
+                        app.rebuild_filter();
+                        app.invalidate();
+                    } else if id == IDC_TITLE || id == IDC_CATEGORY || id == IDC_BODY {
+                        if !app.dirty_editor {
+                            app.dirty_editor = true;
+                            app.invalidate();
                         }
-
-                        ui.add_space(6.0);
-
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Backup JSON").size(12.0).color(TEXT_SECONDARY),
-                                )
-                                .fill(BG_SURFACE)
-                                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                                .corner_radius(CornerRadius::same(7))
-                                .min_size(Vec2::new(92.0, 32.0)),
-                            )
-                            .on_hover_text("Xuất bản sao lưu JSON toàn bộ Prompt & Command")
-                            .clicked()
-                        {
-                            match self.db.export_json_backup() {
-                                Ok(p) => {
-                                    self.toast = Some((
-                                        format!("Đã xuất backup: {}", p.display()),
-                                        false,
-                                        Instant::now(),
-                                    ));
-                                }
-                                Err(e) => {
-                                    self.toast = Some((e, true, Instant::now()));
-                                }
+                    }
+                    return 0;
+                }
+                match id {
+                    TRAY_SHOW => unsafe { app.show_fast() },
+                    TRAY_QUIT => {
+                        app.quit_flag = true;
+                        unsafe { DestroyWindow(hwnd) };
+                    }
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                let x = (lp & 0xFFFF) as i16 as i32;
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                if !app.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    unsafe { TrackMouseEvent(&mut tme) };
+                    app.tracking_mouse = true;
+                }
+                let next = app.hit_test(x, y).unwrap_or(Action::None);
+                if next != app.hover_action {
+                    app.hover_action = next;
+                    app.invalidate();
+                }
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                app.tracking_mouse = false;
+                if app.hover_action != Action::None {
+                    app.hover_action = Action::None;
+                    app.invalidate();
+                }
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                let x = (lp & 0xFFFF) as i16 as i32;
+                let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                if let Some(a) = app.hit_test(x, y) {
+                    unsafe { app.handle_action(a) };
+                }
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                let d = ((wp >> 16) & 0xFFFF) as i16 as i32;
+                let step = if d > 0 { -2 } else { 2 };
+                app.list_scroll = (app.list_scroll + step).clamp(0, app.max_scroll);
+                app.invalidate();
+            }
+            0
+        }
+        WM_APP_TRAY => {
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                match (lp & 0xFFFF) as u32 {
+                    windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP | WM_LBUTTONDBLCLK => unsafe { app.show_fast() },
+                    WM_RBUTTONUP => {
+                        let m = unsafe { CreatePopupMenu() };
+                        if !m.is_null() {
+                            let s1 = to_wide("Mở DevVault  (Ctrl+Alt+V)");
+                            let s2 = to_wide("Thoát hẳn");
+                            unsafe {
+                                AppendMenuW(m, MF_STRING, TRAY_SHOW, s1.as_ptr());
+                                AppendMenuW(m, MF_SEPARATOR, 0, null());
+                                AppendMenuW(m, MF_STRING, TRAY_QUIT, s2.as_ptr());
+                                let mut pt: POINT = zeroed();
+                                GetCursorPos(&mut pt);
+                                SetForegroundWindow(hwnd);
+                                TrackPopupMenu(m, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
+                                DestroyMenu(m);
                             }
                         }
-                    });
-                });
-            });
-
-        // ================= BOTTOM STATUS BAR =================
-        egui::TopBottomPanel::bottom("status_bar")
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(20, 7)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some((msg, is_err, ts)) = &self.toast
-                        && ts.elapsed() < Duration::from_secs(6)
-                    {
-                        let (bg, fg) = if *is_err {
-                            (DANGER_BG, DANGER_FG)
-                        } else {
-                            (SUCCESS_BG, SUCCESS_FG)
-                        };
-                        egui::Frame::new()
-                            .fill(bg)
-                            .corner_radius(CornerRadius::same(5))
-                            .inner_margin(egui::Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(msg).size(12.0).strong().color(fg));
-                            });
-                    } else {
-                        ui.label(
-                            RichText::new(format!(
-                                "SQLite: {}  ·  Ctrl+K tìm  ·  Ctrl+1/2 chuyển tab  ·  Ctrl+N thêm mới",
-                                self.db.path.display()
-                            ))
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                        );
                     }
-                });
-            });
-
-        // ================= MAIN CONTENT =================
-        match self.section {
-            ActiveSection::Prompts => self.render_prompts_workspace(ctx),
-            ActiveSection::Commands => {
-                egui::CentralPanel::default()
-                    .frame(
-                        egui::Frame::new()
-                            .fill(BG_CANVAS)
-                            .inner_margin(egui::Margin::symmetric(20, 16)),
-                    )
-                    .show(ctx, |ui| self.render_commands_workspace(ui));
-            }
-        }
-
-        // ================= MODALS =================
-        self.render_modal(ctx);
-    }
-}
-
-impl DevVaultApp {
-    fn render_prompts_workspace(&mut self, ctx: &egui::Context) {
-        let q = self.search.trim().to_lowercase();
-        let filtered: Vec<PromptItem> = self
-            .prompts
-            .iter()
-            .filter(|p| {
-                q.is_empty()
-                    || p.key_name.to_lowercase().contains(&q)
-                    || p.detail_content.to_lowercase().contains(&q)
-            })
-            .cloned()
-            .collect();
-
-        if filtered.is_empty() {
-            egui::CentralPanel::default()
-                .frame(
-                    egui::Frame::new()
-                        .fill(BG_CANVAS)
-                        .inner_margin(egui::Margin::symmetric(20, 16)),
-                )
-                .show(ctx, |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("Không tìm thấy Prompt nào phù hợp")
-                                    .size(15.0)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new("Thử từ khóa khác hoặc bấm '+ Thêm Prompt' ở góc trên.")
-                                    .size(13.0)
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                    });
-                });
-            return;
-        }
-
-        let selected_prompt = self
-            .selected_prompt_id
-            .as_ref()
-            .and_then(|id| filtered.iter().find(|p| &p.id == id))
-            .or_else(|| filtered.first())
-            .cloned();
-
-        let mut action_copy: Option<(String, String, String)> = None;
-        let mut action_fav: Option<String> = None;
-        let mut action_edit: Option<PromptItem> = None;
-        let mut action_delete: Option<(String, String)> = None;
-
-        // === LEFT VERTICAL SIDEBAR (Native SidePanel -> guaranteed vertical stack + resizable!) ===
-        egui::SidePanel::left("prompts_left_sidebar")
-            .resizable(true)
-            .default_width(370.0)
-            .width_range(280.0..=520.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(10, 10)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("prompts_list_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for p in &filtered {
-                            let is_sel = selected_prompt
-                                .as_ref()
-                                .map(|s| s.id == p.id)
-                                .unwrap_or(false);
-                            let copied = self.is_recently_copied(&p.id);
-
-                            let row_bg = if is_sel { BG_SELECTED } else { BG_SURFACE };
-                            let row_border = if is_sel {
-                                Color32::from_rgb(199, 210, 254)
-                            } else {
-                                BORDER_SUBTLE
-                            };
-
-                            egui::Frame::new()
-                                .fill(row_bg)
-                                .stroke(Stroke::new(1.0_f32, row_border))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.vertical(|ui| {
-                                        ui.horizontal(|ui| {
-                                            let star_col =
-                                                if p.is_favorite { AMBER_FG } else { TEXT_MUTED };
-                                            let star_txt = if p.is_favorite { "★" } else { "☆" };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(star_txt)
-                                                            .size(13.5)
-                                                            .color(star_col),
-                                                    )
-                                                    .fill(Color32::TRANSPARENT),
-                                                )
-                                                .clicked()
-                                            {
-                                                action_fav = Some(p.id.clone());
-                                            }
-
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if copy_chip_btn(ui, copied) {
-                                                        action_copy = Some((
-                                                            p.id.clone(),
-                                                            p.detail_content.clone(),
-                                                            p.key_name.clone(),
-                                                        ));
-                                                    }
-                                                    ui.add_space(6.0);
-                                                    let title_col = if is_sel {
-                                                        BRAND_TINT_FG
-                                                    } else {
-                                                        TEXT_PRIMARY
-                                                    };
-                                                    ui.with_layout(
-                                                        egui::Layout::left_to_right(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            let resp = ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(&p.key_name)
-                                                                        .size(13.5)
-                                                                        .strong()
-                                                                        .color(title_col),
-                                                                )
-                                                                .truncate()
-                                                                .sense(egui::Sense::click()),
-                                                            );
-                                                            if resp.clicked() {
-                                                                self.selected_prompt_id =
-                                                                    Some(p.id.clone());
-                                                            }
-                                                        },
-                                                    );
-                                                },
-                                            );
-                                        });
-
-                                        let snippet: String = p
-                                            .detail_content
-                                            .replace('\n', " ")
-                                            .chars()
-                                            .take(64)
-                                            .collect();
-                                        let sub_resp = ui.add(
-                                            egui::Label::new(
-                                                RichText::new(snippet)
-                                                    .size(11.5)
-                                                    .color(TEXT_MUTED),
-                                            )
-                                            .truncate()
-                                            .sense(egui::Sense::click()),
-                                        );
-                                        if sub_resp.clicked() {
-                                            self.selected_prompt_id = Some(p.id.clone());
-                                        }
-                                    });
-                                });
-                            ui.add_space(6.0);
-                        }
-                    });
-            });
-
-        // === RIGHT READING & ACTION PANE ===
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_CANVAS)
-                    .inner_margin(egui::Margin::same(16)),
-            )
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(BG_SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(18))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.set_height(ui.available_height());
-
-                        if let Some(p) = selected_prompt {
-                            let copied = self.is_recently_copied(&p.id);
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(&p.key_name)
-                                            .size(18.0)
-                                            .strong()
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    let char_cnt = p.detail_content.chars().count();
-                                    let word_cnt = p.detail_content.split_whitespace().count();
-                                    ui.label(
-                                        RichText::new(format!("{word_cnt} từ  ·  {char_cnt} ký tự"))
-                                            .size(12.0)
-                                            .color(TEXT_MUTED),
-                                    );
-                                });
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Xóa")
-                                                        .size(12.5)
-                                                        .color(DANGER_FG),
-                                                )
-                                                .fill(DANGER_BG)
-                                                .corner_radius(CornerRadius::same(6))
-                                                .min_size(Vec2::new(56.0, 32.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            action_delete =
-                                                Some((p.id.clone(), p.key_name.clone()));
-                                        }
-
-                                        ui.add_space(6.0);
-
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("Sửa")
-                                                        .size(12.5)
-                                                        .color(TEXT_PRIMARY),
-                                                )
-                                                .fill(BG_WELL)
-                                                .corner_radius(CornerRadius::same(6))
-                                                .min_size(Vec2::new(58.0, 32.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            action_edit = Some(p.clone());
-                                        }
-
-                                        ui.add_space(6.0);
-
-                                        let (bg, fg, lbl) = if copied {
-                                            (SUCCESS_BG, SUCCESS_FG, "✓ Đã sao chép!")
-                                        } else {
-                                            (BRAND, Color32::WHITE, "Copy Prompt")
-                                        };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(lbl)
-                                                        .size(13.0)
-                                                        .strong()
-                                                        .color(fg),
-                                                )
-                                                .fill(bg)
-                                                .corner_radius(CornerRadius::same(7))
-                                                .min_size(Vec2::new(124.0, 32.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            action_copy = Some((
-                                                p.id.clone(),
-                                                p.detail_content.clone(),
-                                                p.key_name.clone(),
-                                            ));
-                                        }
-                                    },
-                                );
-                            });
-
-                            ui.add_space(12.0);
-                            ui.separator();
-                            ui.add_space(10.0);
-
-                            egui::Frame::new()
-                                .fill(BG_WELL)
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::same(14))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.set_height(ui.available_height());
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("prompt_detail_scroll")
-                                        .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&p.detail_content)
-                                                        .size(13.5)
-                                                        .color(TEXT_PRIMARY),
-                                                )
-                                                .wrap()
-                                                .selectable(true),
-                                            );
-                                        });
-                                });
-                        }
-                    });
-            });
-
-        if let Some((id, txt, lbl)) = action_copy {
-            self.copy_with_feedback(&id, &txt, &lbl);
-        }
-        if let Some(id) = action_fav {
-            let _ = self.db.toggle_prompt_fav(&id);
-            self.reload_all();
-        }
-        if let Some(p) = action_edit {
-            self.modal = ModalState::EditPrompt {
-                id: Some(p.id),
-                key_name: p.key_name,
-                detail_content: p.detail_content,
-                is_favorite: p.is_favorite,
-            };
-        }
-        if let Some((id, title)) = action_delete {
-            self.modal = ModalState::ConfirmDelete {
-                is_prompt: true,
-                id,
-                title,
-            };
-        }
-    }
-
-    fn render_commands_workspace(&mut self, ui: &mut egui::Ui) {
-        // Category Filter Pill Rail
-        let mut categories: Vec<String> = DEFAULT_CATEGORIES.iter().map(|s| s.to_string()).collect();
-        for c in &self.commands {
-            if !c.category.is_empty() && !categories.iter().any(|x| x.eq_ignore_ascii_case(&c.category)) {
-                categories.push(c.category.clone());
-            }
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            for cat in &categories {
-                let active = self.selected_category == *cat;
-                let (bg, fg, border) = if active {
-                    (BRAND_TINT_BG, BRAND_TINT_FG, Color32::from_rgb(165, 180, 252))
-                } else {
-                    (BG_SURFACE, TEXT_SECONDARY, BORDER_SUBTLE)
-                };
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(cat).size(12.0).strong().color(fg))
-                            .fill(bg)
-                            .stroke(Stroke::new(1.0_f32, border))
-                            .corner_radius(CornerRadius::same(14))
-                            .min_size(Vec2::new(0.0, 26.0)),
-                    )
-                    .clicked()
-                {
-                    self.selected_category = cat.clone();
+                    _ => {}
                 }
             }
-        });
-
-        ui.add_space(12.0);
-
-        let q = self.search.trim().to_lowercase();
-        let filtered: Vec<CommandItem> = self
-            .commands
-            .iter()
-            .filter(|c| {
-                let cat_ok = match self.selected_category.as_str() {
-                    "Tất cả" => true,
-                    "Yêu thích" => c.is_favorite,
-                    other => c.category.eq_ignore_ascii_case(other),
-                };
-                if !cat_ok {
-                    return false;
-                }
-                q.is_empty()
-                    || c.title.to_lowercase().contains(&q)
-                    || c.command.to_lowercase().contains(&q)
-                    || c.description.to_lowercase().contains(&q)
-                    || c.category.to_lowercase().contains(&q)
-                    || c.tags.iter().any(|t| t.to_lowercase().contains(&q))
-            })
-            .cloned()
-            .collect();
-
-        if filtered.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("Không có câu lệnh nào trong mục này")
-                            .size(15.0)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Đổi bộ lọc danh mục hoặc bấm '+ Thêm Lệnh' ở góc trên.")
-                            .size(13.0)
-                            .color(TEXT_MUTED),
-                    );
-                });
-            });
-            return;
+            0
         }
-
-        let mut action_copy: Option<(String, String, String)> = None;
-        let mut action_vars: Option<CommandItem> = None;
-        let mut action_fav: Option<String> = None;
-        let mut action_edit: Option<CommandItem> = None;
-        let mut action_delete: Option<(String, String)> = None;
-
-        egui::ScrollArea::vertical()
-            .id_salt("commands_grid_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for pair in filtered.chunks(2) {
-                    ui.columns(2, |cols| {
-                        for (idx, cmd) in pair.iter().enumerate() {
-                            let col_ui = &mut cols[idx];
-                            let copied = self.is_recently_copied(&cmd.id);
-                            let vars = extract_variables(&cmd.command);
-
-                            egui::Frame::new()
-                                .fill(BG_SURFACE)
-                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(egui::Margin::same(14))
-                                .show(col_ui, |ui| {
-                                    ui.set_width(ui.available_width());
-
-                                    // Header row: Title + Category Pill + Star
-                                    ui.horizontal(|ui| {
-                                        let star_col = if cmd.is_favorite { AMBER_FG } else { TEXT_MUTED };
-                                        let star_txt = if cmd.is_favorite { "★" } else { "☆" };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(star_txt).size(14.0).color(star_col),
-                                                )
-                                                .fill(Color32::TRANSPARENT),
-                                            )
-                                            .clicked()
-                                        {
-                                            action_fav = Some(cmd.id.clone());
-                                        }
-
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&cmd.title)
-                                                    .size(14.0)
-                                                    .strong()
-                                                    .color(TEXT_PRIMARY),
-                                            )
-                                            .truncate(),
-                                        );
-
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                egui::Frame::new()
-                                                    .fill(BRAND_TINT_BG)
-                                                    .corner_radius(CornerRadius::same(10))
-                                                    .inner_margin(egui::Margin::symmetric(8, 2))
-                                                    .show(ui, |ui| {
-                                                        ui.label(
-                                                            RichText::new(&cmd.category)
-                                                                .size(11.0)
-                                                                .strong()
-                                                                .color(BRAND_TINT_FG),
-                                                        );
-                                                    });
-                                            },
-                                        );
-                                    });
-
-                                    if !cmd.description.is_empty() {
-                                        ui.add_space(3.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&cmd.description)
-                                                    .size(12.0)
-                                                    .color(TEXT_SECONDARY),
-                                            )
-                                            .wrap(),
-                                        );
-                                    }
-
-                                    ui.add_space(8.0);
-
-                                    // Crisp Light Code Well
-                                    egui::Frame::new()
-                                        .fill(BG_WELL)
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .corner_radius(CornerRadius::same(7))
-                                        .inner_margin(egui::Margin::symmetric(10, 8))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&cmd.command)
-                                                        .monospace()
-                                                        .size(12.0)
-                                                        .color(TEXT_PRIMARY),
-                                                )
-                                                .wrap()
-                                                .selectable(true),
-                                            );
-                                        });
-
-                                    ui.add_space(9.0);
-
-                                    // Footer row: Tags + Actions
-                                    ui.horizontal(|ui| {
-                                        for tag in cmd.tags.iter().take(3) {
-                                            ui.label(
-                                                RichText::new(format!("#{tag}"))
-                                                    .size(11.0)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                        }
-
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new("Xóa").size(11.5).color(DANGER_FG),
-                                                        )
-                                                        .fill(DANGER_BG)
-                                                        .corner_radius(CornerRadius::same(5)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    action_delete = Some((cmd.id.clone(), cmd.title.clone()));
-                                                }
-
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new("Sửa").size(11.5).color(TEXT_SECONDARY),
-                                                        )
-                                                        .fill(BG_WELL)
-                                                        .corner_radius(CornerRadius::same(5)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    action_edit = Some(cmd.clone());
-                                                }
-
-                                                if !vars.is_empty()
-                                                    && ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new("Điền biến")
-                                                                    .size(11.5)
-                                                                    .strong()
-                                                                    .color(AMBER_FG),
-                                                            )
-                                                            .fill(AMBER_BG)
-                                                            .corner_radius(CornerRadius::same(5)),
-                                                        )
-                                                        .on_hover_text(format!(
-                                                            "Lệnh có tham số: {}",
-                                                            vars.join(", ")
-                                                        ))
-                                                        .clicked()
-                                                {
-                                                    action_vars = Some(cmd.clone());
-                                                }
-
-                                                if copy_chip_btn(ui, copied) {
-                                                    action_copy = Some((
-                                                        cmd.id.clone(),
-                                                        cmd.command.clone(),
-                                                        cmd.title.clone(),
-                                                    ));
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-                        }
-                    });
-                    ui.add_space(10.0);
-                }
-            });
-
-        if let Some((id, txt, lbl)) = action_copy {
-            self.copy_with_feedback(&id, &txt, &lbl);
-        }
-        if let Some(cmd) = action_vars {
-            let vars = extract_variables(&cmd.command);
-            let mut values = HashMap::new();
-            for v in &vars {
-                values.insert(v.clone(), String::new());
+        WM_HOTKEY => {
+            if wp as i32 == HOTKEY_ID && let Some(app) = unsafe { get_app(hwnd) } {
+                unsafe { app.toggle_hotkey() };
             }
-            self.modal = ModalState::FillVariables { cmd, vars, values };
+            0
         }
-        if let Some(id) = action_fav {
-            let _ = self.db.toggle_command_fav(&id);
-            self.reload_all();
+        WM_APP_WAKE => {
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                unsafe { app.show_fast() };
+            }
+            0
         }
-        if let Some(c) = action_edit {
-            self.modal = ModalState::EditCommand {
-                id: Some(c.id),
-                title: c.title,
-                command: c.command,
-                category: c.category,
-                description: c.description,
-                tags_text: c.tags.join(", "),
-                is_favorite: c.is_favorite,
-            };
+        WM_APP_POST_INIT => {
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                unsafe { app.deferred_init(wp as u64) };
+            }
+            0
         }
-        if let Some((id, title)) = action_delete {
-            self.modal = ModalState::ConfirmDelete {
-                is_prompt: false,
-                id,
-                title,
-            };
+        WM_CLOSE => {
+            if let Some(app) = unsafe { get_app(hwnd) } && !app.quit_flag {
+                unsafe { app.hide_to_tray() };
+                return 0;
+            }
+            unsafe { DestroyWindow(hwnd) };
+            0
         }
+        WM_ENDSESSION => {
+            if wp != 0 {
+                store::shutdown_writer();
+            }
+            0
+        }
+        WM_DESTROY => {
+            if let Some(app) = unsafe { get_app(hwnd) } {
+                unsafe {
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
+                    if app.tray_added {
+                        let _ = win_clip::shell_notify_icon(NIM_DELETE, &app.tray_nid);
+                        app.tray_added = false;
+                    }
+                    app.back.destroy();
+                    app.gdi.destroy();
+                }
+            }
+            unsafe { PostQuitMessage(0) };
+            0
+        }
+        WM_VSCROLL => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
-
-    fn render_modal(&mut self, ctx: &egui::Context) {
-        let mut close_modal = false;
-        let mut save_prompt_action: Option<PromptItem> = None;
-        let mut save_cmd_action: Option<CommandItem> = None;
-        let mut copy_resolved_action: Option<(String, String, String)> = None;
-        let mut do_delete_action: Option<(bool, String, String)> = None;
-
-        match &mut self.modal {
-            ModalState::None => {}
-            ModalState::EditPrompt {
-                id,
-                key_name,
-                detail_content,
-                is_favorite,
-            } => {
-                let win_title = if id.is_some() {
-                    "Sửa Prompt"
-                } else {
-                    "Thêm Prompt mới"
-                };
-                egui::Window::new(win_title)
-                    .collapsible(false)
-                    .resizable(true)
-                    .default_width(640.0)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .frame(modal_frame())
-                    .show(ctx, |ui| {
-                        ui.label(RichText::new("Tên Prompt").size(12.5).strong().color(TEXT_SECONDARY));
-                        ui.add(
-                            egui::TextEdit::singleline(key_name)
-                                .hint_text("vd: Code Reviewer chuẩn Senior...")
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.add_space(10.0);
-
-                        ui.label(RichText::new("Nội dung chi tiết").size(12.5).strong().color(TEXT_SECONDARY));
-                        egui::ScrollArea::vertical()
-                            .max_height(320.0)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::multiline(detail_content)
-                                        .desired_rows(12)
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text("Nhập nội dung prompt..."),
-                                );
-                            });
-                        ui.add_space(8.0);
-                        ui.checkbox(is_favorite, "Ghim yêu thích (★)");
-                        ui.add_space(12.0);
-
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let can_save = !key_name.trim().is_empty();
-                                if ui
-                                    .add_enabled(
-                                        can_save,
-                                        egui::Button::new(
-                                            RichText::new("Lưu Prompt")
-                                                .size(13.0)
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(BRAND)
-                                        .corner_radius(CornerRadius::same(7))
-                                        .min_size(Vec2::new(110.0, 32.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    let now = Utc::now().to_rfc3339();
-                                    let pid = id.clone().unwrap_or_else(|| {
-                                        format!("prompt-{}", Utc::now().timestamp_millis())
-                                    });
-                                    save_prompt_action = Some(PromptItem {
-                                        id: pid,
-                                        key_name: key_name.clone(),
-                                        detail_content: detail_content.clone(),
-                                        is_favorite: *is_favorite,
-                                        created_at: String::new(),
-                                        updated_at: now,
-                                    });
-                                    close_modal = true;
-                                }
-                                ui.add_space(8.0);
-                                if ui.button("Hủy").clicked() {
-                                    close_modal = true;
-                                }
-                            });
-                        });
-                    });
-            }
-
-            ModalState::EditCommand {
-                id,
-                title,
-                command,
-                category,
-                description,
-                tags_text,
-                is_favorite,
-            } => {
-                let win_title = if id.is_some() {
-                    "Sửa Câu Lệnh"
-                } else {
-                    "Thêm Câu Lệnh mới"
-                };
-                egui::Window::new(win_title)
-                    .collapsible(false)
-                    .resizable(true)
-                    .default_width(580.0)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .frame(modal_frame())
-                    .show(ctx, |ui| {
-                        ui.label(RichText::new("Tiêu đề lệnh").size(12.5).strong().color(TEXT_SECONDARY));
-                        ui.add(
-                            egui::TextEdit::singleline(title)
-                                .hint_text("vd: Build Rust Release")
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.add_space(8.0);
-
-                        ui.label(
-                            RichText::new("Câu lệnh (dùng <tham_so> hoặc [tham_so] để tự hỏi điền biến)")
-                                .size(12.5)
-                                .strong()
-                                .color(TEXT_SECONDARY),
-                        );
-                        ui.add(
-                            egui::TextEdit::multiline(command)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_rows(4)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("vd: git checkout -b <branch_name>"),
-                        );
-                        ui.add_space(8.0);
-
-                        ui.columns(2, |cols| {
-                            cols[0].label(RichText::new("Danh mục").size(12.0).strong().color(TEXT_SECONDARY));
-                            egui::ComboBox::from_id_salt("cmd_cat_combo")
-                                .selected_text(category.as_str())
-                                .show_ui(&mut cols[0], |ui| {
-                                    for c in ["Git", "Docker", "Terminal", "Node/NPM", "Database", "DevOps", "Custom"] {
-                                        ui.selectable_value(category, c.to_string(), c);
-                                    }
-                                });
-
-                            cols[1].label(RichText::new("Tags (phân cách dấu phẩy)").size(12.0).strong().color(TEXT_SECONDARY));
-                            cols[1].add(
-                                egui::TextEdit::singleline(tags_text)
-                                    .hint_text("rust, build, deploy")
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
-
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Mô tả ngắn").size(12.0).strong().color(TEXT_SECONDARY));
-                        ui.add(
-                            egui::TextEdit::singleline(description)
-                                .hint_text("Ghi chú công dụng...")
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.add_space(6.0);
-                        ui.checkbox(is_favorite, "Ghim yêu thích (★)");
-                        ui.add_space(12.0);
-
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let can_save = !title.trim().is_empty() && !command.trim().is_empty();
-                                if ui
-                                    .add_enabled(
-                                        can_save,
-                                        egui::Button::new(
-                                            RichText::new("Lưu Lệnh")
-                                                .size(13.0)
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(BRAND)
-                                        .corner_radius(CornerRadius::same(7))
-                                        .min_size(Vec2::new(105.0, 32.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    let now = Utc::now().to_rfc3339();
-                                    let cid = id.clone().unwrap_or_else(|| {
-                                        format!("cmd-{}", Utc::now().timestamp_millis())
-                                    });
-                                    let tags: Vec<String> = tags_text
-                                        .split(',')
-                                        .map(|s| s.trim().to_lowercase())
-                                        .filter(|s| !s.is_empty())
-                                        .collect();
-                                    save_cmd_action = Some(CommandItem {
-                                        id: cid,
-                                        title: title.clone(),
-                                        command: command.clone(),
-                                        category: category.clone(),
-                                        description: description.clone(),
-                                        tags,
-                                        is_favorite: *is_favorite,
-                                        created_at: String::new(),
-                                        updated_at: now,
-                                    });
-                                    close_modal = true;
-                                }
-                                ui.add_space(8.0);
-                                if ui.button("Hủy").clicked() {
-                                    close_modal = true;
-                                }
-                            });
-                        });
-                    });
-            }
-
-            ModalState::FillVariables { cmd, vars, values } => {
-                egui::Window::new("Điền Tham Số Câu Lệnh")
-                    .collapsible(false)
-                    .resizable(false)
-                    .default_width(520.0)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .frame(modal_frame())
-                    .show(ctx, |ui| {
-                        ui.label(RichText::new(&cmd.title).size(14.5).strong().color(TEXT_PRIMARY));
-                        if !cmd.description.is_empty() {
-                            ui.label(RichText::new(&cmd.description).size(12.0).color(TEXT_MUTED));
-                        }
-                        ui.add_space(10.0);
-
-                        for v in vars.iter() {
-                            ui.label(
-                                RichText::new(format!("<{v}>"))
-                                    .monospace()
-                                    .size(12.0)
-                                    .strong()
-                                    .color(BRAND_TINT_FG),
-                            );
-                            let entry = values.entry(v.clone()).or_default();
-                            ui.add(
-                                egui::TextEdit::singleline(entry)
-                                    .font(egui::TextStyle::Monospace)
-                                    .hint_text(format!("Nhập giá trị cho {v}..."))
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.add_space(6.0);
-                        }
-
-                        let resolved = resolve_variables(&cmd.command, values);
-                        ui.add_space(4.0);
-                        ui.label(RichText::new("Xem trước câu lệnh:").size(12.0).strong().color(TEXT_SECONDARY));
-                        egui::Frame::new()
-                            .fill(BG_WELL)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(egui::Margin::same(10))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&resolved)
-                                            .monospace()
-                                            .size(12.5)
-                                            .color(TEXT_PRIMARY),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Copy Câu Lệnh")
-                                                .size(13.0)
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(BRAND)
-                                        .corner_radius(CornerRadius::same(7))
-                                        .min_size(Vec2::new(125.0, 32.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    copy_resolved_action =
-                                        Some((cmd.id.clone(), resolved, cmd.title.clone()));
-                                    close_modal = true;
-                                }
-                                ui.add_space(8.0);
-                                if ui.button("Hủy").clicked() {
-                                    close_modal = true;
-                                }
-                            });
-                        });
-                    });
-            }
-
-            ModalState::ConfirmDelete { is_prompt, id, title } => {
-                egui::Window::new("Xác nhận xóa")
-                    .collapsible(false)
-                    .resizable(false)
-                    .default_width(400.0)
-                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                    .frame(modal_frame())
-                    .show(ctx, |ui| {
-                        let kind = if *is_prompt { "Prompt" } else { "Câu lệnh" };
-                        ui.label(
-                            RichText::new(format!("Bạn chắc chắn muốn xóa {kind} này?"))
-                                .size(13.5)
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(title.as_str()).size(14.0).strong().color(DANGER_FG));
-                        ui.add_space(14.0);
-                        ui.horizontal(|ui| {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Xóa vĩnh viễn")
-                                                .size(12.5)
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(DANGER)
-                                        .corner_radius(CornerRadius::same(6))
-                                        .min_size(Vec2::new(108.0, 30.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    do_delete_action = Some((*is_prompt, id.clone(), title.clone()));
-                                    close_modal = true;
-                                }
-                                ui.add_space(8.0);
-                                if ui.button("Hủy").clicked() {
-                                    close_modal = true;
-                                }
-                            });
-                        });
-                    });
-            }
-        }
-
-        if let Some(p) = save_prompt_action {
-            let pid = p.id.clone();
-            match self.db.upsert_prompt(&p) {
-                Ok(()) => {
-                    self.selected_prompt_id = Some(pid);
-                    self.reload_all();
-                    self.toast = Some((format!("Đã lưu Prompt: {}", p.key_name), false, Instant::now()));
-                }
-                Err(e) => self.toast = Some((e, true, Instant::now())),
-            }
-        }
-        if let Some(c) = save_cmd_action {
-            match self.db.upsert_command(&c) {
-                Ok(()) => {
-                    self.reload_all();
-                    self.toast = Some((format!("Đã lưu Lệnh: {}", c.title), false, Instant::now()));
-                }
-                Err(e) => self.toast = Some((e, true, Instant::now())),
-            }
-        }
-        if let Some((id, txt, lbl)) = copy_resolved_action {
-            self.copy_with_feedback(&id, &txt, &lbl);
-        }
-        if let Some((is_prompt, id, title)) = do_delete_action {
-            let res = if is_prompt {
-                self.db.delete_prompt(&id)
-            } else {
-                self.db.delete_command(&id)
-            };
-            match res {
-                Ok(()) => {
-                    self.reload_all();
-                    self.toast = Some((format!("Đã xóa: {title}"), false, Instant::now()));
-                }
-                Err(e) => self.toast = Some((e, true, Instant::now())),
-            }
-        }
-        if close_modal {
-            self.modal = ModalState::None;
-        }
-    }
-}
-
-fn section_pill(
-    ui: &mut egui::Ui,
-    current: &mut ActiveSection,
-    target: ActiveSection,
-    label: &str,
-) {
-    let selected = *current == target;
-    let fill = if selected { BG_SURFACE } else { Color32::TRANSPARENT };
-    let text_col = if selected { BRAND_TINT_FG } else { TEXT_SECONDARY };
-    let stroke = if selected {
-        Stroke::new(1.0_f32, BORDER_SUBTLE)
-    } else {
-        Stroke::NONE
-    };
-    if ui
-        .add(
-            egui::Button::new(RichText::new(label).size(12.5).strong().color(text_col))
-                .fill(fill)
-                .stroke(stroke)
-                .corner_radius(CornerRadius::same(6))
-                .min_size(Vec2::new(112.0, 26.0)),
-        )
-        .clicked()
-    {
-        *current = target;
-    }
-}
-
-fn copy_chip_btn(ui: &mut egui::Ui, copied: bool) -> bool {
-    let (bg, fg, lbl) = if copied {
-        (SUCCESS_BG, SUCCESS_FG, "✓ Đã chép")
-    } else {
-        (BRAND_TINT_BG, BRAND_TINT_FG, "Copy")
-    };
-    ui.add(
-        egui::Button::new(RichText::new(lbl).size(11.5).strong().color(fg))
-            .fill(bg)
-            .corner_radius(CornerRadius::same(5))
-            .min_size(Vec2::new(56.0, 24.0)),
-    )
-    .clicked()
-}
-
-fn modal_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(BG_SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::same(18))
-        .shadow(egui::Shadow {
-            offset: [0, 8],
-            blur: 24,
-            spread: 0,
-            color: Color32::from_black_alpha(32),
-        })
-}
-
-fn setup_light_theme_and_fonts(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::light();
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.window_fill = BG_SURFACE;
-    visuals.panel_fill = BG_CANVAS;
-    visuals.extreme_bg_color = BG_WELL;
-    visuals.faint_bg_color = BG_WELL;
-
-    visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-
-    visuals.widgets.inactive.bg_fill = BG_WELL;
-    visuals.widgets.inactive.weak_bg_fill = BG_SURFACE;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(226, 232, 240);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BRAND);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-
-    visuals.widgets.active.bg_fill = BRAND;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-
-    visuals.selection.bg_fill = Color32::from_rgb(199, 210, 254);
-    visuals.selection.stroke = Stroke::new(1.0_f32, BRAND_TINT_FG);
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.button_padding = Vec2::new(10.0, 5.0);
-    ctx.set_style(style);
-
-    let mut fonts = FontDefinitions::default();
-    for (name, path) in [
-        ("segoe_ui", r"C:\Windows\Fonts\segoeui.ttf"),
-        ("arial", r"C:\Windows\Fonts\arial.ttf"),
-        ("segoe_sym", r"C:\Windows\Fonts\seguisym.ttf"),
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert(name.to_owned(), FontData::from_owned(bytes).into());
-            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
-                if name == "segoe_ui" {
-                    fam.insert(0, name.to_owned());
-                } else {
-                    fam.push(name.to_owned());
-                }
-            }
-        }
-    }
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
-        fonts
-            .font_data
-            .insert("consolas".to_owned(), FontData::from_owned(bytes).into());
-        if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
-            fam.insert(0, "consolas".to_owned());
-        }
-    }
-    ctx.set_fonts(fonts);
 }
